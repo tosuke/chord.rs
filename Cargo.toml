@@ -1,0 +1,9 @@
+# Virtual workspace: CLI/library live in crates/inference (package/target
+# names remain `tsumugi-ggml` / `tsumugi_ggml`), the HTTP server in
+# crates/server. One shared Cargo.lock (resolver 3) covers the whole
+# workspace. The default member keeps existing root `cargo build/run` and
+# feature flags selecting the CLI.
+[workspace]
+resolver = "3"
+members = ["crates/inference", "crates/server"]
+default-members = ["crates/inference"]

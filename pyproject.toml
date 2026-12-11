@@ -1,0 +1,24 @@
+[project]
+name = "chord-rs-tools"
+version = "0.1.0"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+dependencies = [
+    "gguf",
+    "huggingface-hub",
+    "numpy",
+    "safetensors",
+]
+
+[tool.uv]
+package = false
+
+[dependency-groups]
+# Torch参照実装を使う検証・比較ツール用。変換ツールのみなら不要。
+# uv run --group reference tools/run_audio.py ...
+reference = [
+    "torch>=2.8",
+    "sheetsage2-refined @ git+https://github.com/anime-song/SheetSage2-Refined",
+    "tsumugi-chords @ git+https://github.com/anime-song/Tsumugi-Chords",
+    "tsumugi-genres @ git+https://github.com/anime-song/Tsumugi-Genres",
+]

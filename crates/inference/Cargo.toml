@@ -1,0 +1,35 @@
+[package]
+name = "tsumugi-ggml"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[lib]
+name = "tsumugi_ggml"
+path = "src/lib.rs"
+
+[[bin]]
+name = "tsumugi-ggml"
+path = "src/main.rs"
+
+[dependencies]
+gguf-rs-lib = { version = "0.3.10", features = ["mmap"] }
+hound = "3.5"
+rustfft = "6.4"
+half = "2.7"
+memmap2 = "0.9"
+safetensors = "0.7"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[features]
+cuda = ["llama-cpp-sys-2/cuda"]
+vulkan = ["llama-cpp-sys-2/vulkan"]
+
+# llama.cpp enables Metal automatically on macOS; the `metal` feature is listed
+# explicitly so the intent is visible. Linux keeps the previous set.
+[target.'cfg(target_os = "macos")'.dependencies]
+llama-cpp-sys-2 = { version = "=0.1.161", default-features = false, features = ["openmp", "metal"] }
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+llama-cpp-sys-2 = { version = "=0.1.161", default-features = false, features = ["openmp"] }

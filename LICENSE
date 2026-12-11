@@ -1,0 +1,44 @@
+MIT License
+
+Copyright (c) 2026 tosuke
+Portions derived from upstream projects copyright (c) 2026 anime-song
+(Tsumugi-Genres, Tsumugi-Chords, SheetSage2-Refined; MIT-licensed source code).
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+---
+
+The MIT license above applies to the source code in this repository only.
+It does NOT cover model weights, decoder data, or GGUF bundles produced
+from them. Those are licensed separately for non-commercial use only:
+
+- anime-song/Tsumugi-Genres weights (genres.safetensors):
+  CC BY-NC 4.0 (https://huggingface.co/anime-song/Tsumugi-Genres)
+- anime-song/Tsumugi-Chords weights and decoder tables
+  (chord-model.safetensors, semi_tables.npz, chord_lm.npz, and the
+  decoder.json derived from them): CC BY-NC 4.0
+  (https://huggingface.co/anime-song/Tsumugi-Chords)
+- anime-song/SheetSage2-Refined weights and heads:
+  CC BY-NC 4.0 (https://huggingface.co/anime-song/SheetSage2-Refined).
+  This is a fine-tune of m-a-p/SheetSage2, which is itself CC BY-NC 4.0.
+
+GGUF bundles built by tools/convert_to_gguf.py embed the above weights
+(and, for Chords, the decoder), so the bundles themselves contain
+CC BY-NC 4.0 material: do not use them commercially, and redistribute
+them only with attribution and under the same non-commercial terms.

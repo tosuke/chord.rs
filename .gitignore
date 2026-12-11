@@ -1,0 +1,11 @@
+/target/
+__pycache__/
+
+# Generated model weights
+*.gguf
+
+# Local audio samples and build artifacts
+*.wav
+
+# uv-managed Python environment
+.venv/
