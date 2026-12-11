@@ -5,11 +5,11 @@
 //!   repeated `analysis` text part (`genres` | `chords` | `section_genres`);
 //! - pure-Rust decoding (WAV via `hound`, FLAC/AAC/MP4 via Symphonia) that
 //!   preserves channels + sample rate as interleaved `f32`;
-//! - single-flight GGML inference behind a semaphore. The permit is reserved
-//!   *before* the body is consumed, so queued uploads fail fast with 503
-//!   instead of buffering while inference is busy; it is held across the
-//!   upload timeout and the blocking decode+inference job, and never runs on
-//!   the async executor.
+//! - bounded in-flight pipeline: an admission semaphore (`--max-in-flight`)
+//!   reserved *before* the body is consumed, a single CPU-prep permit for
+//!   decode + resample, and a single GPU inference permit. Queued uploads
+//!   fail fast with 503 instead of buffering while inference is busy; both
+//!   blocking jobs run on `spawn_blocking` and never on the async executor.
 
 mod decode;
 
@@ -29,7 +29,7 @@ use axum::{
 };
 use clap::Parser;
 use serde_json::{Value, json};
-use tokio::sync::{Semaphore, TryAcquireError};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
 use tower_http::limit::RequestBodyLimitLayer;
 
 // ---------------------------------------------------------------------------
@@ -43,7 +43,8 @@ fn default_threads() -> i32 {
         .max(1)
 }
 
-/// Stateless audio-analysis HTTP server (GGML inference behind one permit).
+/// Stateless audio-analysis HTTP server (bounded in-flight pipeline:
+/// admission plus one CPU-prep and one GPU inference permit).
 #[derive(Debug, Parser)]
 #[command(name = "tsumugi-server", version)]
 struct Args {
@@ -82,6 +83,14 @@ struct Args {
     /// Timeout for reading the multipart upload.
     #[arg(long, default_value_t = 120)]
     upload_timeout_secs: u64,
+
+    /// Maximum concurrent in-flight `POST /v1/analyze` requests, from
+    /// admission (before the body is read) through inference. Additional
+    /// requests fail fast with 503 `busy` without consuming the body.
+    /// Default 2 keeps one upload/CPU-prep able to overlap one GPU
+    /// inference; use 1 for strict serial single-flight.
+    #[arg(long, default_value_t = 2)]
+    max_in_flight: usize,
 }
 
 // ---------------------------------------------------------------------------
@@ -91,8 +100,18 @@ struct Args {
 #[derive(Clone)]
 struct AppState {
     engine: Arc<tsumugi_ggml::api::Engine>,
-    /// Single concurrency permit for decode+inference.
-    semaphore: Arc<Semaphore>,
+    /// Admission semaphore: bounds whole in-flight requests (upload read +
+    /// CPU-prep wait/work + GPU wait/work). Acquired with `try_acquire`
+    /// before the body is touched; saturated means stable 503.
+    admission: Arc<Semaphore>,
+    /// Single CPU-prep permit: at most one decode + resample job runs at a
+    /// time, limiting competition and transient RAM (compressed bytes +
+    /// decoded PCM + resampled buffers coexist only here).
+    cpu: Arc<Semaphore>,
+    /// Single GPU inference permit: at most one GGML job runs at a time.
+    /// Acquired asynchronously after preparation; a waiter cancelled before
+    /// acquisition never starts GPU work.
+    gpu: Arc<Semaphore>,
     max_upload_bytes: usize,
     max_duration_secs: u64,
     upload_timeout: Duration,
@@ -378,6 +397,113 @@ async fn read_upload(
     })
 }
 
+/// Try to reserve admission without waiting. Saturated means stable 503 so
+/// load balancers can retry elsewhere; the caller must invoke this before
+/// touching the request body. Kept as a helper so the ordering
+/// (admission-before-body) is unit-tested without model bundles.
+fn try_admission(
+    admission: &Arc<Semaphore>,
+) -> Result<OwnedSemaphorePermit, (StatusCode, Json<Value>)> {
+    admission
+        .clone()
+        .try_acquire_owned()
+        .map_err(|err| match err {
+            TryAcquireError::NoPermits => error_json(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "busy",
+                "server is busy; retry later",
+            ),
+            TryAcquireError::Closed => error_json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                "server is shutting down",
+            ),
+        })
+}
+
+/// CPU preparation on a blocking thread: waits for the single CPU-prep
+/// permit (cancellable; dropping the future while waiting releases
+/// admission because no work has started), then runs `work` in
+/// `spawn_blocking` with both admission and CPU permits held inside the
+/// closure. Admission is returned with the prepared value on success and
+/// dropped inside on failure; if the outer future is cancelled while the
+/// blocking job runs, the thread still owns both permits until it finishes,
+/// so admission stays bounded during non-cancellable work. `work` is CPU-only:
+/// decode plus `Engine::prepare` (resampling mono 24 kHz, and stereo 25.6 kHz
+/// only for Chords, using engine metadata for branch selection; no GGML and
+/// no log-mel/HCQT).
+async fn cpu_prepare<T>(
+    admission: OwnedSemaphorePermit,
+    cpu: Arc<Semaphore>,
+    work: impl FnOnce() -> Result<T, (StatusCode, Json<Value>)> + Send + 'static,
+) -> Result<(OwnedSemaphorePermit, T), (StatusCode, Json<Value>)>
+where
+    T: Send + 'static,
+{
+    let cpu_permit = cpu.acquire_owned().await.map_err(|_| {
+        error_json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "server is shutting down",
+        )
+    })?;
+    tokio::task::spawn_blocking(move || {
+        let _cpu_hold = cpu_permit;
+        // Admission stays inside for the whole blocking job.
+        match work() {
+            Ok(value) => Ok((admission, value)),
+            Err(err) => {
+                drop(admission);
+                Err(err)
+            }
+        }
+    })
+    .await
+    .map_err(|_| {
+        error_json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "preparation task failed",
+        )
+    })?
+}
+
+/// GPU inference on a blocking thread: acquires the single GPU permit
+/// asynchronously first (cancellable; a future cancelled here never starts
+/// GPU work and drops admission plus the prepared value), then runs `work`
+/// in `spawn_blocking` with both permits held inside. Cancellation
+/// mid-inference does not release early: the thread owns both permits until
+/// it finishes.
+async fn gpu_infer<T>(
+    admission: OwnedSemaphorePermit,
+    gpu: Arc<Semaphore>,
+    work: impl FnOnce() -> Result<T, (StatusCode, Json<Value>)> + Send + 'static,
+) -> Result<T, (StatusCode, Json<Value>)>
+where
+    T: Send + 'static,
+{
+    let gpu_permit = gpu.acquire_owned().await.map_err(|_| {
+        error_json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "server is shutting down",
+        )
+    })?;
+    tokio::task::spawn_blocking(move || {
+        let _admission_hold = admission;
+        let _gpu_hold = gpu_permit;
+        work()
+    })
+    .await
+    .map_err(|_| {
+        error_json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "inference task failed",
+        )
+    })?
+}
+
 async fn analyze(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -401,26 +527,13 @@ async fn analyze(
         ));
     }
 
-    // Reserve the single-flight permit BEFORE consuming the body, so uploads
-    // queued behind a busy GPU fail fast with 503 instead of buffering tens
-    // of megabytes first. Never wait: a second concurrent request gets a
-    // stable 503 so load balancers can retry elsewhere.
-    let permit = state
-        .semaphore
-        .clone()
-        .try_acquire_owned()
-        .map_err(|err| match err {
-            TryAcquireError::NoPermits => error_json(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "busy",
-                "server is busy; retry later",
-            ),
-            TryAcquireError::Closed => error_json(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "internal",
-                "server is shutting down",
-            ),
-        })?;
+    // Reserve admission BEFORE consuming the body, so uploads queued beyond
+    // `--max-in-flight` fail fast with 503 instead of buffering tens of
+    // megabytes first. Never wait: a saturated admission semaphore means a
+    // stable 503 so load balancers can retry elsewhere. The permit is held
+    // across the streaming read: dropping the upload (client disconnect,
+    // timeout) releases it.
+    let admission = try_admission(&state.admission)?;
 
     // Parse the multipart envelope here (not as an extractor) so a wrong
     // content-type also yields the stable error JSON.
@@ -432,10 +545,6 @@ async fn analyze(
         )
     })?;
 
-    // The permit is held across the streaming read: dropping the upload
-    // (client disconnect, timeout) releases it, and on success it moves
-    // into the blocking job below so inference stays reserved even if the
-    // connection is cancelled mid-analysis.
     let upload = tokio::time::timeout(
         state.upload_timeout,
         read_upload(multipart, state.max_upload_bytes, total_cap),
@@ -452,16 +561,20 @@ async fn analyze(
     let requested = parse_analyses(&upload.analyses)?;
     let filename = sanitize_filename(upload.filename.as_deref());
 
-    // Move everything the blocking job needs by value. The owned permit is
-    // held inside the blocking closure (not outside), so even if the HTTP
-    // connection is cancelled the permit stays held until inference
-    // finishes, and GGML never touches the async executor.
-    let engine = state.engine.clone();
+    // Stage 1 (CPU-only, one at a time): decode plus `Engine::prepare`
+    // off the async runtime. `prepare` resamples mono 24 kHz (and stereo
+    // 25.6 kHz only when Chords is requested) using engine metadata for
+    // branch selection; it performs no GGML and stores no log-mel/HCQT.
+    // The admission permit moves into the blocking job and returns with the
+    // prepared value, so admission stays bounded even if the outer future is
+    // cancelled while blocking work runs. The compressed `bytes` and the raw
+    // `Audio` are dropped at the closure boundary; only the opaque
+    // `PreparedAnalysis` is held while waiting for the GPU permit below.
     let max_duration_secs = state.max_duration_secs;
     let bytes = upload.bytes;
-    let blocking = tokio::task::spawn_blocking(move || {
-        let _held: tokio::sync::OwnedSemaphorePermit = permit;
-
+    let cpu = state.cpu.clone();
+    let engine_cpu = state.engine.clone();
+    let (admission, prepared) = cpu_prepare(admission, cpu, move || {
         let decoded = decode::decode_bytes(bytes, filename.as_deref(), max_duration_secs)
             .map_err(decode_error_response)?;
 
@@ -477,23 +590,29 @@ async fn analyze(
                 format!("invalid decoded audio: {err}"),
             )
         })?;
+        let prepared = engine_cpu.prepare(&audio, &requested);
+        drop(audio);
+        Ok::<_, (StatusCode, Json<Value>)>(prepared)
+    })
+    .await?;
 
+    // Stage 2 (single GPU inference): async-wait for the GPU permit first so
+    // a cancelled waiter never starts GPU work and drops the prepared input;
+    // then run the single blocking inference job holding both permits even
+    // if the client disconnects mid-inference. GGML never touches the async
+    // executor.
+    let engine = state.engine.clone();
+    let gpu = state.gpu.clone();
+    let (status, report) = gpu_infer(admission, gpu, move || {
         // Per-analysis failures are reported inside `Report::errors`. Partial
         // success (at least one result) stays 200 with the same structure;
         // if every requested analysis failed, the same structure goes out
         // with a 5xx instead of pretending success.
-        let report: tsumugi_ggml::api::Report = engine.analyze(&audio, &requested);
+        let report: tsumugi_ggml::api::Report = engine.analyze_prepared(prepared);
         let status = report_status(report.results.is_empty());
         Ok::<_, (StatusCode, Json<Value>)>((status, Json(report)))
-    });
-
-    let (status, report) = blocking.await.map_err(|_| {
-        error_json(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "internal",
-            "inference task failed",
-        )
-    })??;
+    })
+    .await?;
 
     Ok((status, report))
 }
@@ -575,6 +694,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if args.threads <= 0 {
         return Err("threads must be positive".into());
     }
+    if args.max_in_flight == 0 || args.max_in_flight > Semaphore::MAX_PERMITS {
+        return Err("max-in-flight must be positive and within semaphore limits".into());
+    }
 
     let paths = tsumugi_ggml::api::ModelPaths {
         refined: args.refined,
@@ -584,7 +706,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let engine = tsumugi_ggml::api::Engine::load(paths, args.threads)?;
     let state = AppState {
         engine: Arc::new(engine),
-        semaphore: Arc::new(Semaphore::new(1)),
+        admission: Arc::new(Semaphore::new(args.max_in_flight)),
+        cpu: Arc::new(Semaphore::new(1)),
+        gpu: Arc::new(Semaphore::new(1)),
         max_upload_bytes: args.max_upload_bytes,
         max_duration_secs: args.max_duration_secs,
         upload_timeout: Duration::from_secs(args.upload_timeout_secs.max(1)),
@@ -867,6 +991,348 @@ mod tests {
         assert_eq!(body["error"]["code"], "invalid_request");
     }
 
+    /// Model-free admission ordering: with admission saturated, even a
+    /// garbage (non-multipart) body is a 503 `busy`, never a 400. The stub
+    /// mirrors production order (`try_admission` before any body work), so a
+    /// 503 here proves the router rejects before consuming the body.
+    #[tokio::test]
+    async fn admission_is_reserved_before_body() {
+        use axum::routing::post;
+
+        async fn stub(
+            State(admission): State<Arc<Semaphore>>,
+            _req: Request,
+        ) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
+            let _permit = try_admission(&admission)?;
+            Err::<(StatusCode, Json<Value>), _>(error_json(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "unreached",
+            ))
+        }
+
+        async fn post_stub(app: axum::Router, body: Vec<u8>) -> (StatusCode, Value) {
+            use axum::body::to_bytes;
+            let req = axum::http::Request::builder()
+                .method("POST")
+                .uri("/t")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body))
+                .unwrap();
+            let res = app.oneshot_request(req).await.unwrap();
+            let status = res.status();
+            let bytes = to_bytes(res.into_body(), 64 * 1024).await.unwrap();
+            (
+                status,
+                serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+            )
+        }
+
+        let admission = Arc::new(Semaphore::new(1));
+        let app = || {
+            axum::Router::new()
+                .route("/t", post(stub))
+                .with_state(admission.clone())
+        };
+
+        // Unsaturated: passes admission, stub body error is 400.
+        let (status, body) = post_stub(app(), b"{}".to_vec()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["code"], "invalid_request");
+
+        // Saturated: same garbage body is 503 without reading it.
+        let _held = admission.clone().try_acquire_owned().unwrap();
+        let (status, body) = post_stub(app(), b"{}".to_vec()).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert_eq!(body["error"]["code"], "busy");
+    }
+
+    /// Pipeline overlap without models: job 1 holds the GPU (blocking on a
+    /// oneshot), job 2 finishes CPU prep before job 1 releases the GPU, a
+    /// third admission attempt fails fast, and GPU concurrency never exceeds
+    /// one. Deterministic via `Notify`/oneshots; no sleeps.
+    #[tokio::test]
+    async fn prep_overlaps_gpu_and_third_rejected() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::{Notify, oneshot};
+
+        let admission = Arc::new(Semaphore::new(2));
+        let cpu = Arc::new(Semaphore::new(1));
+        let gpu = Arc::new(Semaphore::new(1));
+
+        let gpu_entered = Arc::new(Notify::new());
+        let prep2_done = Arc::new(Notify::new());
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+
+        // Job 1: fast CPU prep, then GPU work held until the test releases it.
+        let j1 = tokio::spawn({
+            let admission_permit = admission.clone().try_acquire_owned().unwrap();
+            let cpu = cpu.clone();
+            let gpu = gpu.clone();
+            let entered = gpu_entered.clone();
+            let active = active.clone();
+            let max = max_active.clone();
+            async move {
+                let (adm, _) = cpu_prepare(admission_permit, cpu, || {
+                    Ok::<u8, (StatusCode, Json<Value>)>(1)
+                })
+                .await
+                .unwrap();
+                gpu_infer(adm, gpu, move || {
+                    let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    max.fetch_max(cur, Ordering::SeqCst);
+                    entered.notify_one();
+                    let _ = release_rx.blocking_recv();
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    Ok::<u8, (StatusCode, Json<Value>)>(1)
+                })
+                .await
+                .unwrap();
+            }
+        });
+        gpu_entered.notified().await;
+        assert_eq!(active.load(Ordering::SeqCst), 1);
+
+        // Job 2: prep must complete while job 1 still holds the GPU.
+        let j2 = tokio::spawn({
+            let admission_permit = admission.clone().try_acquire_owned().unwrap();
+            let cpu = cpu.clone();
+            let gpu = gpu.clone();
+            let prepd = prep2_done.clone();
+            let active = active.clone();
+            let max = max_active.clone();
+            async move {
+                let (adm, value) = cpu_prepare(admission_permit, cpu, move || {
+                    prepd.notify_one();
+                    Ok::<u8, (StatusCode, Json<Value>)>(2)
+                })
+                .await
+                .unwrap();
+                assert_eq!(value, 2);
+                gpu_infer(adm, gpu, move || {
+                    let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    max.fetch_max(cur, Ordering::SeqCst);
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    Ok::<u8, (StatusCode, Json<Value>)>(2)
+                })
+                .await
+                .unwrap();
+            }
+        });
+        prep2_done.notified().await;
+        // Second prep finished while the first GPU job is still held; the
+        // GPU itself never overlapped.
+        assert_eq!(active.load(Ordering::SeqCst), 1);
+        assert_eq!(max_active.load(Ordering::SeqCst), 1);
+
+        // Third request: admission saturated (jobs 1+2 hold both permits),
+        // so `try_admission` fails fast with stable 503 before any body work.
+        let third = try_admission(&admission);
+        assert!(third.is_err());
+        let (status, body) = third.unwrap_err();
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["error"]["code"], "busy");
+
+        let _ = release_tx.send(());
+        j1.await.unwrap();
+        j2.await.unwrap();
+        assert_eq!(max_active.load(Ordering::SeqCst), 1);
+    }
+
+    /// A future dropped while async-waiting for the GPU permit never starts
+    /// GPU work and releases admission. Deterministic: the waiter future is
+    /// polled exactly once to `Pending` while the GPU permit is deliberately
+    /// held, then dropped; no spawn/abort race and no yields. (Overlap of a
+    /// running GPU job with CPU prep is covered independently by
+    /// `prep_overlaps_gpu_and_third_rejected`.)
+    #[tokio::test]
+    async fn cancelled_gpu_waiter_never_runs() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::task::Poll;
+        use std::time::Duration;
+
+        let admission = Arc::new(Semaphore::new(1));
+        let gpu = Arc::new(Semaphore::new(1));
+        let _gpu_hold = gpu.clone().acquire_owned().await.unwrap();
+
+        let started = Arc::new(AtomicBool::new(false));
+        let admission_permit = admission.clone().try_acquire_owned().unwrap();
+        let mut waiter = Box::pin(gpu_infer(admission_permit, gpu.clone(), {
+            let started = started.clone();
+            move || {
+                started.store(true, Ordering::SeqCst);
+                Ok::<u8, (StatusCode, Json<Value>)>(1)
+            }
+        }));
+        // Poll exactly once: with the GPU permit held the waiter must pend
+        // without entering the blocking closure.
+        let was_pending = std::future::poll_fn(|cx| match waiter.as_mut().poll(cx) {
+            Poll::Pending => Poll::Ready(true),
+            Poll::Ready(_) => Poll::Ready(false),
+        })
+        .await;
+        assert!(
+            was_pending,
+            "GPU waiter must pend while the GPU permit is held"
+        );
+        drop(waiter);
+        // Dropping a pending waiter releases admission and never runs it.
+        assert!(
+            !started.load(Ordering::SeqCst),
+            "cancelled waiter must never start GPU work"
+        );
+        let _permit =
+            tokio::time::timeout(Duration::from_secs(10), admission.clone().acquire_owned())
+                .await
+                .expect("admission releases after dropping a pending GPU waiter")
+                .unwrap();
+        drop(_gpu_hold);
+        assert!(
+            !started.load(Ordering::SeqCst),
+            "releasing the GPU late must not run dropped work"
+        );
+    }
+
+    /// Dropping a future while waiting for the CPU permit releases admission
+    /// and never runs the blocking work. Deterministic: the waiter future is
+    /// polled exactly once to `Pending` while the CPU permit is deliberately
+    /// held, then dropped; no spawn/abort race and no yields.
+    #[tokio::test]
+    async fn dropping_cpu_wait_releases_admission() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::task::Poll;
+        use std::time::Duration;
+
+        let admission = Arc::new(Semaphore::new(1));
+        let cpu = Arc::new(Semaphore::new(1));
+        let _cpu_hold = cpu.clone().acquire_owned().await.unwrap();
+
+        let ran = Arc::new(AtomicBool::new(false));
+        let admission_permit = admission.clone().try_acquire_owned().unwrap();
+        assert!(admission.clone().try_acquire_owned().is_err());
+        let mut waiter = Box::pin(cpu_prepare(admission_permit, cpu.clone(), {
+            let ran = ran.clone();
+            move || {
+                ran.store(true, Ordering::SeqCst);
+                Ok::<u8, (StatusCode, Json<Value>)>(1)
+            }
+        }));
+        // Poll exactly once: with the CPU permit held the waiter must pend
+        // without entering the blocking closure.
+        let was_pending = std::future::poll_fn(|cx| match waiter.as_mut().poll(cx) {
+            Poll::Pending => Poll::Ready(true),
+            Poll::Ready(_) => Poll::Ready(false),
+        })
+        .await;
+        assert!(
+            was_pending,
+            "CPU waiter must pend while the CPU permit is held"
+        );
+        drop(waiter);
+        assert!(
+            !ran.load(Ordering::SeqCst),
+            "cancelled CPU waiter must never run blocking work"
+        );
+        let _permit =
+            tokio::time::timeout(Duration::from_secs(10), admission.clone().acquire_owned())
+                .await
+                .expect("admission releases after dropping a pending CPU waiter")
+                .unwrap();
+    }
+
+    /// Running blocking work keeps its permits across outer cancellation:
+    /// aborting while a CPU job (and separately a GPU job) is blocked inside
+    /// `spawn_blocking` must not free admission/CPU/GPU early; the permits
+    /// stay held until the blocking thread finishes, then release. Entry is a
+    /// `Notify` awaited under a timeout; release is awaited as real semaphore
+    /// acquisitions under a timeout. No sleeps, no yield-count assumptions.
+    #[tokio::test]
+    async fn blocking_work_holds_permits_across_cancellation() {
+        use std::time::Duration;
+        use tokio::sync::{Notify, oneshot};
+
+        // CPU phase: abort the outer waiter mid-blocking; permits stay held.
+        {
+            let admission = Arc::new(Semaphore::new(1));
+            let cpu = Arc::new(Semaphore::new(1));
+            let entered = Arc::new(Notify::new());
+            let (release_tx, release_rx) = oneshot::channel::<()>();
+            let admission_permit = admission.clone().try_acquire_owned().unwrap();
+            let handle = tokio::spawn({
+                let cpu = cpu.clone();
+                let entered = entered.clone();
+                async move {
+                    let _ = cpu_prepare(admission_permit, cpu, move || {
+                        entered.notify_one();
+                        let _ = release_rx.blocking_recv();
+                        Ok::<u8, (StatusCode, Json<Value>)>(1)
+                    })
+                    .await;
+                }
+            });
+            tokio::time::timeout(Duration::from_secs(10), entered.notified())
+                .await
+                .expect("CPU blocking work must start");
+            assert!(admission.clone().try_acquire_owned().is_err());
+            assert!(cpu.clone().try_acquire_owned().is_err());
+            handle.abort();
+            let _ = handle.await;
+            // The blocking thread still owns both permits: `release` has not
+            // been sent yet, so it cannot have exited regardless of how the
+            // abort was scheduled.
+            assert!(admission.clone().try_acquire_owned().is_err());
+            assert!(cpu.clone().try_acquire_owned().is_err());
+            let _ = release_tx.send(());
+            // Await the actual post-release acquisitions under a timeout
+            // instead of polling with yields.
+            tokio::time::timeout(Duration::from_secs(10), async {
+                let _a = admission.clone().acquire_owned().await.unwrap();
+                let _c = cpu.clone().acquire_owned().await.unwrap();
+            })
+            .await
+            .expect("permits release after blocking CPU work finishes");
+        }
+
+        // GPU phase: same guarantee for admission + GPU permits.
+        {
+            let admission = Arc::new(Semaphore::new(1));
+            let gpu = Arc::new(Semaphore::new(1));
+            let entered = Arc::new(Notify::new());
+            let (release_tx, release_rx) = oneshot::channel::<()>();
+            let admission_permit = admission.clone().try_acquire_owned().unwrap();
+            let handle = tokio::spawn({
+                let gpu = gpu.clone();
+                let entered = entered.clone();
+                async move {
+                    let _ = gpu_infer(admission_permit, gpu, move || {
+                        entered.notify_one();
+                        let _ = release_rx.blocking_recv();
+                        Ok::<u8, (StatusCode, Json<Value>)>(1)
+                    })
+                    .await;
+                }
+            });
+            tokio::time::timeout(Duration::from_secs(10), entered.notified())
+                .await
+                .expect("GPU blocking work must start");
+            assert!(admission.clone().try_acquire_owned().is_err());
+            assert!(gpu.clone().try_acquire_owned().is_err());
+            handle.abort();
+            let _ = handle.await;
+            assert!(admission.clone().try_acquire_owned().is_err());
+            assert!(gpu.clone().try_acquire_owned().is_err());
+            let _ = release_tx.send(());
+            tokio::time::timeout(Duration::from_secs(10), async {
+                let _a = admission.clone().acquire_owned().await.unwrap();
+                let _g = gpu.clone().acquire_owned().await.unwrap();
+            })
+            .await
+            .expect("permits release after blocking GPU work finishes");
+        }
+    }
+
     #[test]
     fn decode_failures_map_to_stable_codes() {
         let (status, Json(body)) =
@@ -895,8 +1361,8 @@ mod tests {
     ///
     /// Device selection stays in the core (e.g. `TSUMUGI_GGML_DEVICE=MTL0`
     /// for macOS Metal): these tests assert decoded musical content, never
-    /// backend identity, so the same suite validates Metal on `~/Music`
-    /// M4A/FLAC via `TSUMUGI_TEST_AUDIO` with no committed models or audio.
+    /// backend identity, so the same suite validates Metal on local
+    /// audio via `TSUMUGI_TEST_AUDIO` with no committed models or audio.
     struct LiveHarness {
         state: AppState,
         bytes: Vec<u8>,
@@ -916,12 +1382,37 @@ mod tests {
         }
 
         fn load_with(paths: tsumugi_ggml::api::ModelPaths, max_upload_bytes: usize) -> Self {
+            Self::load_with_flight(paths, max_upload_bytes, 2)
+        }
+
+        /// Variant with an explicit admission bound. Live 503 tests use
+        /// `max_in_flight = 1` for strict single-flight, or fill all permits
+        /// of the default bound; both prove admission-before-body.
+        fn load_serial(max_upload_bytes: usize) -> Self {
+            Self::load_with_flight(
+                tsumugi_ggml::api::ModelPaths {
+                    refined: std::env::var("TSUMUGI_TEST_REFINED").unwrap().into(),
+                    genres: std::env::var("TSUMUGI_TEST_GENRES").unwrap().into(),
+                    chords: std::env::var("TSUMUGI_TEST_CHORDS").unwrap().into(),
+                },
+                max_upload_bytes,
+                1,
+            )
+        }
+
+        fn load_with_flight(
+            paths: tsumugi_ggml::api::ModelPaths,
+            max_upload_bytes: usize,
+            max_in_flight: usize,
+        ) -> Self {
             let engine = tsumugi_ggml::api::Engine::load(paths, 2).unwrap();
             let audio_path = std::env::var("TSUMUGI_TEST_AUDIO").unwrap();
             Self {
                 state: AppState {
                     engine: Arc::new(engine),
-                    semaphore: Arc::new(Semaphore::new(1)),
+                    admission: Arc::new(Semaphore::new(max_in_flight)),
+                    cpu: Arc::new(Semaphore::new(1)),
+                    gpu: Arc::new(Semaphore::new(1)),
                     max_upload_bytes,
                     max_duration_secs: 900,
                     upload_timeout: Duration::from_secs(120),
@@ -1044,10 +1535,17 @@ mod tests {
         let (status, _, _) = h.post_raw(&h.state, &content_type, None, bad).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
 
-        // Busy: hold the only permit. Queued requests fail fast with 503 —
-        // even when the body itself is invalid (permit is reserved before
-        // the body is consumed) or not multipart at all.
-        let _held = h.state.semaphore.clone().try_acquire_owned().unwrap();
+        // Busy: fill every admission permit (default `max-in-flight` is 2;
+        // a `max-in-flight = 1` harness in `live_serial_busy_is_503` covers the
+        // strict serial case). Queued requests fail fast with 503 — even when
+        // the body itself is invalid (admission is reserved before the body
+        // is consumed) or not multipart at all.
+        let _held0 = h.state.admission.clone().try_acquire_owned().unwrap();
+        let _held1 = h.state.admission.clone().try_acquire_owned().unwrap();
+        assert!(
+            h.state.admission.clone().try_acquire_owned().is_err(),
+            "admission is saturated for the busy check"
+        );
         let (status, body, _) = h
             .post_raw(
                 &h.state,
@@ -1256,12 +1754,35 @@ mod tests {
     /// independence: `section_genres` needs no `chords` analysis).
     ///
     /// Intended to run on Metal (`TSUMUGI_GGML_DEVICE=MTL0` with
-    /// `TSUMUGI_TEST_AUDIO` pointing at a `~/Music` M4A/FLAC). Optional
+    /// `TSUMUGI_TEST_AUDIO` pointing at local audio). Optional
     /// pins describe the fixture without hardcoding private filenames in
     /// the suite: `TSUMUGI_TEST_EXPECT_DURATION_SECS` (±2 s),
     /// `TSUMUGI_TEST_EXPECT_TOP_GENRE`, `TSUMUGI_TEST_EXPECT_SECTIONS`
     /// (section count) and `TSUMUGI_TEST_EXPECT_LABELS` (comma-separated
     /// label sequence). No models or audio are committed.
+    /// Strict serial admission (`max-in-flight = 1`): holding the single
+    /// admission permit makes even a valid upload fail fast with 503 `busy`
+    /// before the body is consumed. Model-free 503 ordering is covered in
+    /// `admission_is_reserved_before_body`; this exercises the same path
+    /// through the real router with real bundles.
+    #[tokio::test]
+    #[ignore]
+    async fn live_serial_busy_is_503() {
+        let h = LiveHarness::load_serial(64 * 1024 * 1024);
+        let content_type = h.multipart_content_type();
+        let _held = h.state.admission.clone().try_acquire_owned().unwrap();
+        let (status, body, _) = h
+            .post_raw(
+                &h.state,
+                &content_type,
+                None,
+                h.multipart_body(&["genres"], Some("sample")),
+            )
+            .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert_eq!(body["error"]["code"], "busy");
+    }
+
     #[tokio::test]
     #[ignore]
     async fn live_unified_results_are_meaningful() {

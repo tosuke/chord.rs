@@ -61,8 +61,8 @@ Errors outside analysis use `{"error": {"code", "message"}}`:
 | 413 | `payload_too_large` | audio bytes over `--max-upload-bytes`, total body over that + 64 KiB framing overhead, decoded audio over `--max-duration-secs` |
 | 415 | `unsupported_audio_codec` | unknown container/codec or undecodable AAC profile |
 | 422 | `unprocessable_audio` | truncated/corrupt audio (incl. FLAC STREAMINFO length mismatch), empty audio, undecodable interleaved audio |
-| 500 | `internal` | all analyses failed (same results/errors shape), semaphore closed, inference task failed |
-| 503 | `busy` | single-flight permit already held; never waits, retry elsewhere |
+| 500 | `internal` | all analyses failed (same results/errors shape), semaphore closed, preparation/inference task failed |
+| 503 | `busy` | admission saturated (`--max-in-flight` permits held); never waits, retry elsewhere |
 
 ## Formats and limits
 
@@ -80,11 +80,36 @@ Errors outside analysis use `{"error": {"code", "message"}}`:
 - Defaults: `--max-upload-bytes 67108864` (audio payload; the body as a
   whole may add ≤ 64 KiB multipart overhead, enforced on `Content-Length`
   and while streaming), `--max-duration-secs 900` (15 min), upload timeout
-  120 s. `0` disables the duration bound.
-- Concurrency: exactly one decode+inference job at a time. The permit is
-  acquired after header validation but before the body is consumed, and held
-  through the blocking job — even if the client disconnects. There is no
-  queue, no cache, nothing spooled to disk.
+  120 s. `0` disables the duration bound. `--max-in-flight 2` bounds whole
+  in-flight requests (see below); must be positive and within semaphore
+  limits.
+- Concurrency (bounded in-flight pipeline, no queue/cache/spool):
+  - Admission (`--max-in-flight`, default 2): whole requests from header
+    validation through inference. Acquired with `try_acquire` after the
+    `Content-Length` fast path but before the body is consumed; saturated
+    means fast 503 `busy` without reading the body. Held across the upload
+    read and both waits; while waiting for CPU/GPU permits, dropping the
+    future releases admission because no blocking work has started.
+  - CPU prep (1 permit): at most one decode + `Engine::prepare` job runs
+    at a time, off the async runtime in `spawn_blocking`. `prepare` resamples
+    mono 24 kHz (and stereo 25.6 kHz only when Chords is requested) using
+    engine metadata for branch selection; it performs no GGML and stores no
+    log-mel/HCQT. The admission permit moves into the blocking closure and
+    returns with the opaque `PreparedAnalysis` (dropped on failure/cancellation
+    there), so admission stays bounded during non-cancellable work. Compressed
+    bytes and the raw `Audio` are dropped at the closure boundary; only the
+    prepared value is held while waiting for the GPU permit.
+  - GPU inference (1 permit): at most one `Engine::analyze_prepared` job runs
+    at a time. The permit is awaited asynchronously after preparation, so a
+    cancelled waiter never starts GPU work; the single `spawn_blocking`
+    inference job then holds both admission and GPU permits even if the client
+    disconnects mid-inference.
+  - Default 2 keeps one upload/CPU-prep able to overlap one GPU inference;
+    `--max-in-flight 1` is strict serial single-flight (no overlap, smaller
+    transient peak). Relative throughput is not claimed here; the parent
+    benchmarks the final builds. The live `busy` tests cover both: the
+    default bound by filling all permits, and a `max-in-flight = 1` harness
+    for the serial case.
 
 ## Running
 
@@ -156,8 +181,7 @@ committed):
 
 - `TSUMUGI_TEST_REFINED` — unified refined bundle (with section head).
 - `TSUMUGI_TEST_GENRES`, `TSUMUGI_TEST_CHORDS` — genres/chords bundles.
-- `TSUMUGI_TEST_AUDIO` — sample audio (WAV/M4A/FLAC), e.g. a `~/Music`
-  track for the Metal run.
+- `TSUMUGI_TEST_AUDIO` — sample audio (WAV/M4A/FLAC) for the Metal run.
 
 Optional fixture pins (no private filenames in the suite itself):
 `TSUMUGI_TEST_EXPECT_DURATION_SECS` (±2 s),
@@ -169,7 +193,7 @@ sequence).
 # macOS Metal example; default `cargo test` stays green without bundles.
 TSUMUGI_GGML_DEVICE=MTL0 \
   TSUMUGI_TEST_REFINED=... TSUMUGI_TEST_GENRES=... TSUMUGI_TEST_CHORDS=... \
-  TSUMUGI_TEST_AUDIO=~/Music/<track>.m4a \
+  TSUMUGI_TEST_AUDIO=<local-audio> \
   cargo test -p tsumugi-server -- --ignored
 ```
 
@@ -179,4 +203,6 @@ lists (whole-song and per section, best first), non-empty chord/key
 intervals, and ordered labeled section intervals — then each analysis alone
 still returns 200 (branch independence).
 `live_analyze_validation_busy_and_caps` covers
-validation, busy-permit, and size-cap behavior.
+validation, busy-permit (fills every admission permit of the default bound),
+and size-cap behavior. `live_serial_busy_is_503` covers the same 503 path
+with a `max-in-flight = 1` harness.
