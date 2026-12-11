@@ -117,7 +117,7 @@ const MULTIPART_OVERHEAD_BYTES: usize = 64 * 1024;
 /// Total HTTP body cap: the audio payload cap plus bounded framing overhead.
 /// `max_upload_bytes` stays an audio payload cap everywhere, including the
 /// `Content-Length` fast path; this is the cap that bounds the body itself.
-fn total_body_cap(max_audio_bytes: usize) -> usize {
+const fn total_body_cap(max_audio_bytes: usize) -> usize {
     max_audio_bytes.saturating_add(MULTIPART_OVERHEAD_BYTES)
 }
 
@@ -211,13 +211,37 @@ fn decode_error_response(err: decode::DecodeError) -> (StatusCode, Json<Value>) 
     }
 }
 
+/// True when `err` wraps the typed body-cap signal at any depth. Framework
+/// limiters surface an over-cap streaming body as
+/// `multer::Error::StreamReadFailed` around a bare
+/// `http_body_util::LengthLimitError`; Axum's `MultipartError::status()`
+/// only recognizes that signal when it arrives boxed as `axum::Error`, so
+/// without this walk the limiter stack (and every chunked or
+/// `Content-Length`-less upload) falls through to `400 invalid_request`
+/// (`failed to read stream`) instead of the stable 413. Walking the full
+/// `source()` chain keeps the mapping exact without matching strings.
+fn is_body_limit_error(err: &(dyn std::error::Error + 'static)) -> bool {
+    let mut current = Some(err);
+    while let Some(source) = current {
+        if source
+            .downcast_ref::<http_body_util::LengthLimitError>()
+            .is_some()
+        {
+            return true;
+        }
+        current = source.source();
+    }
+    false
+}
+
 /// Map an Axum multipart failure to the stable error JSON. Framework
-/// body-limit rejections (including the `LengthLimitError` produced when
-/// the global body bound trips mid-stream without `Content-Length`) become
-/// 413; everything else is a 400. `MultipartError::status()` already encodes
-/// this distinction, so the mapping cannot drift from the framework's.
+/// body-limit rejections become 413: the ones `MultipartError::status()`
+/// already recognizes, plus over-cap streaming bodies (no `Content-Length`
+/// / chunked) whose typed `LengthLimitError` is nested inside
+/// `multer::Error::StreamReadFailed` (see `is_body_limit_error`).
+/// Everything else is a 400.
 fn multipart_rejection(err: MultipartError) -> (StatusCode, Json<Value>) {
-    if err.status() == StatusCode::PAYLOAD_TOO_LARGE {
+    if err.status() == StatusCode::PAYLOAD_TOO_LARGE || is_body_limit_error(&err) {
         return error_json(
             StatusCode::PAYLOAD_TOO_LARGE,
             "payload_too_large",
@@ -714,6 +738,133 @@ mod tests {
         assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
         assert_eq!(body["error"]["code"], "payload_too_large");
         assert!(content_type.starts_with("application/json"));
+    }
+
+    /// Over-cap streaming uploads without `Content-Length` are a typed
+    /// 413, never a 400.
+    ///
+    /// Regression (the full integrated Metal run hit this in
+    /// `live_analyze_validation_busy_and_caps`): with a tiny cap and no
+    /// `Content-Length` header, the framework `Limited` rejection arrives
+    /// as `multer::Error::StreamReadFailed` (`failed to read stream`)
+    /// around a bare `http_body_util::LengthLimitError`, which Axum's
+    /// `MultipartError::status()` does not recognize, so the upload fell
+    /// through to `400 invalid_request` instead of the stable 413. This
+    /// replays the real limiter stack (same layers and order, real
+    /// `read_upload` accounting) with a stub consumer, so it runs
+    /// model-free and fails on the old mapping.
+    #[tokio::test]
+    async fn over_cap_stream_without_content_length_is_413() {
+        use axum::routing::post;
+
+        const MAX_AUDIO: usize = 16;
+        const TOTAL_CAP: usize = total_body_cap(MAX_AUDIO);
+        const BOUNDARY: &str = "regression-boundary";
+
+        async fn stub_consume(
+            req: Request,
+        ) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
+            let multipart = Multipart::from_request(req, &()).await.map_err(|_| {
+                error_json(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    "invalid multipart body: expected multipart/form-data with a valid boundary",
+                )
+            })?;
+            let upload = read_upload(multipart, MAX_AUDIO, TOTAL_CAP).await?;
+            Ok(Json(json!({"audio_bytes": upload.bytes.len()})))
+        }
+
+        fn stub_router() -> axum::Router {
+            // Same limiter stack (and order) as `build_router`.
+            axum::Router::new()
+                .route("/t", post(stub_consume))
+                .layer(DefaultBodyLimit::max(TOTAL_CAP))
+                .layer(RequestBodyLimitLayer::new(TOTAL_CAP))
+                .layer(middleware::from_fn(stable_payload_too_large))
+        }
+
+        fn multipart_body(audio_bytes: usize) -> Vec<u8> {
+            let mut body = Vec::new();
+            body.extend_from_slice(format!("--{BOUNDARY}\r\n").as_bytes());
+            body.extend_from_slice(b"Content-Disposition: form-data; name=\"analysis\"\r\n\r\n");
+            body.extend_from_slice(b"genres\r\n");
+            body.extend_from_slice(format!("--{BOUNDARY}\r\n").as_bytes());
+            body.extend_from_slice(
+                b"Content-Disposition: form-data; name=\"audio\"; filename=\"s\"\r\nContent-Type: application/octet-stream\r\n\r\n",
+            );
+            body.extend_from_slice(&vec![0u8; audio_bytes]);
+            body.extend_from_slice(b"\r\n");
+            body.extend_from_slice(format!("--{BOUNDARY}--\r\n").as_bytes());
+            body
+        }
+
+        async fn post_stub(
+            content_length: Option<String>,
+            body: Vec<u8>,
+        ) -> (StatusCode, Value, String) {
+            use axum::body::to_bytes;
+            let app = stub_router();
+            let mut builder = axum::http::Request::builder()
+                .method("POST")
+                .uri("/t")
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={BOUNDARY}"),
+                );
+            if let Some(len) = content_length {
+                builder = builder.header(header::CONTENT_LENGTH, len);
+            }
+            let res = app
+                .oneshot_request(builder.body(Body::from(body)).unwrap())
+                .await
+                .unwrap();
+            let status = res.status();
+            let response_content_type = res
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+            let bytes = to_bytes(res.into_body(), 64 * 1024).await.unwrap();
+            (
+                status,
+                serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+                response_content_type,
+            )
+        }
+
+        // Over the total cap with no `Content-Length` (chunked shape):
+        // typed 413, not `400 invalid_request`.
+        let (status, body, content_type) = post_stub(None, multipart_body(TOTAL_CAP + 1024)).await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{body}");
+        assert_eq!(body["error"]["code"], "payload_too_large");
+        assert!(content_type.starts_with("application/json"),);
+
+        // Same over-cap body with a lying under-cap `Content-Length`:
+        // still a typed 413 once the stream itself trips the cap.
+        let (status, body, _) =
+            post_stub(Some("128".to_string()), multipart_body(TOTAL_CAP + 1024)).await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{body}");
+        assert_eq!(body["error"]["code"], "payload_too_large");
+
+        // Exact audio cap plus framing overhead passes: the total cap is
+        // the audio cap *plus* `MULTIPART_OVERHEAD_BYTES`, not a second
+        // audio cap.
+        let (status, body, _) = post_stub(None, multipart_body(MAX_AUDIO)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["audio_bytes"], MAX_AUDIO);
+
+        // One byte over the audio cap is still a (precise) 413.
+        let (status, body, _) = post_stub(None, multipart_body(MAX_AUDIO + 1)).await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{body}");
+        assert_eq!(body["error"]["code"], "payload_too_large");
+
+        // Malformed multipart under the cap stays a 400: the chain walk
+        // must not over-correct genuine parse failures into 413s.
+        let (status, body, _) = post_stub(None, b"not multipart at all".to_vec()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["code"], "invalid_request");
     }
 
     #[test]
