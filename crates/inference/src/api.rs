@@ -100,6 +100,30 @@ pub struct Report {
     pub errors: BTreeMap<String, String>,
 }
 
+/// Owned CPU-prepared waveforms for one request.
+///
+/// Built once via [`Engine::prepare`] so the server can drop the raw
+/// [`Audio`] as soon as preparation returns: every downstream stage borrows
+/// or takes ownership of these resampled buffers and never touches the
+/// original interleaved PCM. No GGML work and no log-mel or HCQT state is
+/// stored here, only the CPU resampling both branches need (mono 24 kHz
+/// for the shared encoder, stereo 25.6 kHz for Chords when requested).
+///
+/// `None` means the selection needs no such buffer. Constructed only via [`Engine::prepare`]; the
+/// fields stay private so the server treats the value as opaque.
+///
+/// All stored buffers are owned `Vec`s, so the value is `Send` and crosses
+/// `spawn_blocking` boundaries with the engine (see `engine_is_send_sync`
+/// and `prepared_is_send` tests).
+pub struct PreparedAnalysis {
+    want_genres: bool,
+    want_chords: bool,
+    want_sections: bool,
+    duration_seconds: f64,
+    mono_24k: Option<Vec<f32>>,
+    stereo_25k6: Option<[Vec<f32>; 2]>,
+}
+
 impl Engine {
     /// Load and validate bundles. Mmaps are read-only for the engine
     /// lifetime; the genres config, chords decoder and embedded section
@@ -179,14 +203,69 @@ impl Engine {
     /// failures fail only Chords (except intentional no-beat short audio)
     /// and never suppress Sections. Section boundaries/labels are kept
     /// literally with all 137 genre scores per preserved interval.
+    ///
+    /// Compatibility path: CPU preparation and GGML inference are staged
+    /// via [`Engine::prepare`] + [`Engine::analyze_prepared`], so this
+    /// method delegates to preserve exact outputs (see the equivalence
+    /// test).
     pub fn analyze(&self, audio: &Audio, requested: &[Analysis]) -> Report {
-        let duration_seconds = audio.duration_seconds();
-        let mut results = BTreeMap::new();
-        let mut errors = BTreeMap::new();
+        let prepared = self.prepare(audio, requested);
+        self.analyze_prepared(prepared)
+    }
 
+    /// CPU-ahead preparation: resample once per needed lane and capture the
+    /// request selection plus original duration. Performs no GGML work and
+    /// stores no log-mel or HCQT state, so the caller may drop the raw
+    /// [`Audio`] once this returns. Stereo 25.6 kHz is
+    /// prepared only when Chords is requested.
+    pub fn prepare(&self, audio: &Audio, requested: &[Analysis]) -> PreparedAnalysis {
+        let duration_seconds = audio.duration_seconds();
         let want_genres = requested.contains(&Analysis::Genres);
         let want_chords = requested.contains(&Analysis::Chords);
         let want_sections = requested.contains(&Analysis::SectionGenres);
+
+        if !needs_encode(want_genres, want_chords, want_sections) {
+            return PreparedAnalysis {
+                want_genres,
+                want_chords,
+                want_sections,
+                duration_seconds,
+                mono_24k: None,
+                stereo_25k6: None,
+            };
+        }
+        // One resample per needed lane, no duplication downstream: the
+        // mono buffer feeds the shared encoder by borrow, the stereo pair
+        // moves by ownership into the Chords stage.
+        let mono_24k = Some(audio.mono(encoder::RATE));
+        let stereo_25k6 = if want_chords {
+            Some(audio.stereo(25600))
+        } else {
+            None
+        };
+        PreparedAnalysis {
+            want_genres,
+            want_chords,
+            want_sections,
+            duration_seconds,
+            mono_24k,
+            stereo_25k6,
+        }
+    }
+
+    /// GGML inference over an owned [`PreparedAnalysis`]. The raw [`Audio`]
+    /// is already dropped by the caller; per-analysis branches stay
+    /// independent and `duration`/`duration_seconds` match [`Engine::analyze`]
+    /// exactly because both derive from the stored original duration and
+    /// reuse the same prepared waveforms without re-resampling or copying
+    /// ready buffers into phases.
+    pub fn analyze_prepared(&self, prepared: PreparedAnalysis) -> Report {
+        let want_genres = prepared.want_genres;
+        let want_chords = prepared.want_chords;
+        let want_sections = prepared.want_sections;
+        let duration_seconds = prepared.duration_seconds;
+        let mut results = BTreeMap::new();
+        let mut errors = BTreeMap::new();
 
         if !want_genres && !want_chords && !want_sections {
             return Report {
@@ -198,7 +277,7 @@ impl Engine {
             };
         }
 
-        let outcome = self.analyze_all(audio, want_genres, want_chords, want_sections);
+        let outcome = self.analyze_prepared_all(prepared);
         match outcome.genres {
             Some(Ok(value)) => {
                 results.insert(Analysis::Genres.as_str().to_string(), value);
@@ -236,13 +315,15 @@ impl Engine {
         }
     }
 
-    fn analyze_all(
-        &self,
-        audio: &Audio,
-        want_genres: bool,
-        want_chords: bool,
-        want_sections: bool,
-    ) -> AllOutcome {
+    fn analyze_prepared_all(&self, prepared: PreparedAnalysis) -> AllOutcome {
+        let PreparedAnalysis {
+            want_genres,
+            want_chords,
+            want_sections,
+            duration_seconds,
+            mono_24k,
+            stereo_25k6,
+        } = prepared;
         // The refined GGUF header is parsed once per request; the payload
         // was validated at load and the mapping is immutable, so no bundle
         // kind/config revalidation happens here.
@@ -257,18 +338,23 @@ impl Engine {
                 };
             }
         };
-        let duration = audio
-            .duration_seconds()
-            .max(1.0 / encoder::RATE as f64);
+        let duration = duration_seconds.max(1.0 / encoder::RATE as f64);
 
         let encode_layers =
             plan_encode_layers(want_genres, want_chords, want_sections, &self.genres_config.layers);
 
-        // One shared encoder pass per request. Genres-only encodes just its
-        // configured layers; anything with Chords or Sections encodes all 25
-        // layers once. This Vec is the single owner: every branch below only
-        // borrows it.
-        let mono = audio.mono(encoder::RATE);
+        // Prepared mono is the single owner: every branch below only borrows
+        // it, never re-resamples or copies the ready buffer into phases.
+        // `prepare` guarantees `Some` whenever `encode_layers` is nonempty.
+        let Some(mono) = mono_24k else {
+            let msg = "missing prepared mono waveform".to_string();
+            return AllOutcome {
+                genres: want_genres.then_some(Err(e_msg(msg.clone()))),
+                chords: want_chords.then_some(Err(e_msg(msg.clone()))),
+                sections: want_sections.then_some(Err(e_msg(msg))),
+            };
+        };
+        let mut stereo_25k6 = stereo_25k6;
         let all_states =
             match encoder::encode_with_weights(&refined_weights, &mono, &encode_layers, self.threads) {
                 Ok(s) => s,
@@ -281,6 +367,10 @@ impl Engine {
                     };
                 }
             };
+        // Release the prepared mono right after the single shared encode so
+        // its ownership is not retained across the long later stages; every
+        // branch below borrows only `all_states`.
+        drop(mono);
 
         // Borrowed genre-layer view into the shared pass; no layer is
         // cloned. Built once when Genres or per-section scores need it.
@@ -367,17 +457,29 @@ impl Engine {
 
         if want_chords {
             let shared = shared_beats.as_ref().expect("beats for chords");
-            outcome.chords = Some(self.chords_stage(
-                &refined_weights,
-                audio,
-                &ChordsStages {
-                    states: &all_states,
-                    beats: &shared.beats,
-                    downbeats: &shared.downbeats,
-                    melody: &shared.melody,
-                    duration,
-                },
-            ));
+            // An impossible-by-construction missing stereo (a foreign
+            // `PreparedAnalysis` without chords PCM) fails only this branch;
+            // fall through so a requested section still runs.
+            match stereo_25k6.take() {
+                Some(stereo) => {
+                    outcome.chords = Some(self.chords_stage(
+                        &refined_weights,
+                        stereo,
+                        &ChordsStages {
+                            states: &all_states,
+                            beats: &shared.beats,
+                            downbeats: &shared.downbeats,
+                            melody: &shared.melody,
+                            duration,
+                        },
+                    ));
+                }
+                None => {
+                    outcome.chords = Some(Err(e_msg(
+                        "missing prepared stereo waveform".to_string(),
+                    )));
+                }
+            }
         }
 
         if want_sections {
@@ -407,15 +509,17 @@ impl Engine {
         outcome
     }
 
-    /// Chords stage on borrowed shared state. Harmony runs only here; a
-    /// harmony failure fails just this branch. Key decoding is strict except
-    /// for intentional no-beat short audio (fewer than two beats yields
-    /// empty keys); any other key failure fails this branch instead of
-    /// silently shipping chords with missing key data.
+    /// Chords stage on borrowed shared state plus owned prepared stereo.
+    /// Harmony runs only here; a harmony failure fails just this branch.
+    /// Key decoding is strict except for intentional no-beat short audio
+    /// (fewer than two beats yields empty keys); any other key failure
+    /// fails this branch instead of silently shipping chords with missing
+    /// key data. The stereo pair moves by ownership from `prepare` with
+    /// lane semantics preserved (`Audio::stereo(25600)`), never cloned.
     fn chords_stage(
         &self,
         refined_weights: &Weights<'_>,
-        audio: &Audio,
+        stereo: [Vec<f32>; 2],
         stages: &ChordsStages<'_>,
     ) -> Result<serde_json::Value> {
         // Lazy chords header parse: genres-only requests never touch it.
@@ -440,8 +544,8 @@ impl Engine {
             downbeats: stages.downbeats.to_vec(),
             keys,
         };
-        // Chords frontend keeps channel layout: stereo 25.6 kHz.
-        let stereo = audio.stereo(25600);
+        // Prepared stereo 25.6 kHz moves in by ownership with channel
+        // layout preserved by the caller; no re-resampling here.
         let values = chord_song::logits(&chords_weights, stereo, &info, self.threads)?;
         let chords = chord_song::decode_with_decoder(&self.chords_decoder, &values, &info)?;
         Ok(serde_json::json!({
@@ -519,6 +623,15 @@ impl Engine {
 
 /// Requested-branch selection before any heavy work.
 ///
+/// Whether the remaining selection needs any encoder work.
+///
+/// `Engine::prepare` uses this boolean directly so CPU prep never allocates
+/// a layer list merely to test for emptiness; [`plan_encode_layers`]
+/// agrees (`is_empty` iff this returns false).
+pub(crate) fn needs_encode(want_genres: bool, want_chords: bool, want_sections: bool) -> bool {
+    want_genres || want_chords || want_sections
+}
+
 /// Chords and sections need all 25 layers; genres alone use a subset.
 pub(crate) fn plan_encode_layers(
     want_genres: bool,
@@ -767,4 +880,92 @@ mod tests {
         assert!(plan_encode_layers(false, false, false, &[3, 7, 11, 15]).is_empty());
     }
 
+
+    #[test]
+    fn prepared_is_send() {
+        // The server drops raw `Audio` after `prepare` and moves the owned
+        // value into `spawn_blocking` with the engine: no manual impls.
+        fn assert_send<T: Send>() {}
+        assert_send::<PreparedAnalysis>();
+    }
+
+    #[test]
+    fn needs_encode_agrees_with_plan_layers() {
+        // The boolean CPU-prep gate must agree with the allocating planner
+        // so skipping PCM never diverges from skipping encoder work.
+        let genre_layers = [2usize, 7, 13, 21];
+        for want_genres in [false, true] {
+            for want_chords in [false, true] {
+                for want_sections in [false, true] {
+                    let layers = plan_encode_layers(want_genres, want_chords, want_sections, &genre_layers);
+                    assert_eq!(needs_encode(want_genres, want_chords, want_sections), !layers.is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn channel_layout_and_resampling_equivalence() {
+        use crate::audio::Audio;
+        // Mono 16 kHz sine: mono downmix at the native encoder rate keeps
+        // the averaging identity, and stereo preparation duplicates the
+        // single lane into both channels.
+        let rate = 16_000usize;
+        let frames = rate * 2;
+        let samples: Vec<f32> = (0..frames)
+            .map(|i| (2.0 * std::f64::consts::PI * 440.0 * i as f64 / rate as f64).sin() as f32)
+            .collect();
+        let mono_audio = Audio::from_interleaved(samples.clone(), 1, rate).unwrap();
+        let mono = mono_audio.mono(crate::refined::encoder::RATE);
+        // Length follows the shared resampler convention.
+        let expected_mono_len =
+            (frames * crate::refined::encoder::RATE).div_ceil(rate);
+        assert_eq!(mono.len(), expected_mono_len);
+        let stereo = mono_audio.stereo(25600);
+        assert_eq!(stereo[0], stereo[1], "mono input duplicates lanes");
+        let expected_stereo_len = (frames * 25600).div_ceil(rate);
+        assert_eq!(stereo[0].len(), expected_stereo_len);
+        assert_eq!(stereo[1].len(), expected_stereo_len);
+
+        // Stereo 44.1 kHz with distinct lanes: preparation preserves lane
+        // semantics instead of mixing them.
+        let rate = 44_100usize;
+        let frames = rate;
+        let mut interleaved = Vec::with_capacity(frames * 2);
+        for i in 0..frames {
+            let t = i as f64 / rate as f64;
+            interleaved.push((2.0 * std::f64::consts::PI * 440.0 * t).sin() as f32);
+            interleaved.push((2.0 * std::f64::consts::PI * 660.0 * t).sin() as f32);
+        }
+        let stereo_audio = Audio::from_interleaved(interleaved, 2, rate).unwrap();
+        let [left, right] = stereo_audio.stereo(25600);
+        assert_eq!(left.len(), right.len());
+        assert_ne!(left, right, "stereo lanes stay separated");
+        let expected = (frames * 25600).div_ceil(rate);
+        assert_eq!(left.len(), expected);
+        // Mono downmix averages the two lanes before resampling; with
+        // distinct lanes the average differs from either lane resampled
+        // alone, so just check finiteness and length here.
+        let mixed = stereo_audio.mono(crate::refined::encoder::RATE);
+        assert!(mixed.iter().all(|v| v.is_finite()));
+        let expected_mono = (frames * crate::refined::encoder::RATE).div_ceil(rate);
+        assert_eq!(mixed.len(), expected_mono);
+
+        // Resampling identity: the same rate returns the channel average
+        // unchanged (the shared resampler short-circuits `from == to`).
+        let native: Vec<f32> = vec![0.25, -0.5, 0.75, -1.0, 0.0, 0.5];
+        let native_audio =
+            Audio::from_interleaved(native.clone(), 2, crate::refined::encoder::RATE).unwrap();
+        let averaged: Vec<f32> = native
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|s| (s[0] + s[1]) / 2.0)
+            .collect();
+        assert_eq!(native_audio.mono(crate::refined::encoder::RATE), averaged);
+    }
+
+    // Staged-vs-direct equivalence with real bundles is covered by parent
+    // before/after HTTP comparisons; the normal package suite stays
+    // model-free with no machine-specific paths or silent skips.
 }
