@@ -4,7 +4,7 @@ use crate::{
     graph::{Builder, Node, read},
 };
 use crate::weights::{Dtype, TensorView};
-use std::error::Error;
+use std::{borrow::Cow, error::Error};
 
 const WIDTH: i64 = 256;
 const QUERIES: i64 = 4;
@@ -85,9 +85,22 @@ pub(crate) fn readout_node(
 fn upsample_weights(graph: &mut Builder<'_>) -> Result<Node, Box<dyn Error>> {
     // Kernel size equals stride, so the transposed convolution has no
     // overlapping frames. Project each step into four consecutive frames.
+    // Static transposed-conv shard: the [WIDTH, WIDTH, STRIDE] GGUF bytes
+    // are reordered once on cache miss; the GPU upload is then reused.
     let tensor = graph.tensor("up.weight", &[WIDTH, WIDTH, STRIDE])?;
-    let raw = tensor.data();
+    let name = format!("{}{}up.weight", graph.namespace, graph.prefix);
+    let dims = [WIDTH, WIDTH * STRIDE];
     let elem = tensor.dtype().bytes();
+    let raw = tensor.data();
+    graph.constant_weight(&tensor, &name, &dims, move || {
+        Cow::Owned(reorder_upsample_bytes(raw, elem))
+    })
+}
+
+/// Pure reorder for the static transposed-conv shard: [WIDTH, WIDTH, STRIDE]
+/// GGUF bytes into `[WIDTH, WIDTH * STRIDE]` layout. Called only inside the
+/// `constant_weight` cache-miss closure; unit-tested below.
+fn reorder_upsample_bytes(raw: &[u8], elem: usize) -> Vec<u8> {
     let mut reordered = Vec::with_capacity(raw.len());
     for phase in 0..STRIDE {
         for out_channel in 0..WIDTH {
@@ -98,5 +111,26 @@ fn upsample_weights(graph: &mut Builder<'_>) -> Result<Node, Box<dyn Error>> {
             }
         }
     }
-    Ok(graph.input_type(&[WIDTH, WIDTH * STRIDE], reordered, tensor.ggml_dtype()))
+    reordered
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{STRIDE, WIDTH, reorder_upsample_bytes};
+
+    #[test]
+    fn upsample_reorder_preserves_length_and_spot_checks() {
+        let raw: Vec<u8> = (0..(WIDTH * WIDTH * STRIDE) as usize)
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let out = reorder_upsample_bytes(&raw, 1);
+        assert_eq!(out.len(), raw.len());
+        // (phase 0, out 0, in 0) maps to element 0.
+        assert_eq!(out[0], raw[0]);
+        // (phase 0, out 0, in 1) maps to element (1*WIDTH+0)*STRIDE+0.
+        assert_eq!(out[1], raw[(WIDTH as usize) * (STRIDE as usize)]);
+        // Last position maps to the final strided element.
+        let last = ((STRIDE - 1) * WIDTH * WIDTH + (WIDTH - 1) * WIDTH + (WIDTH - 1)) as usize;
+        assert_eq!(out[out.len() - 1], raw[last]);
+    }
 }

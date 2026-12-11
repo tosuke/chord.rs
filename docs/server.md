@@ -140,6 +140,39 @@ TSUMUGI_GGML_DEVICE=Vulkan0 cargo run --release -p tsumugi-server --features vul
 `--bind` defaults to `127.0.0.1:3000`; `--threads` defaults to available
 parallelism.
 
+## GPU weight residency
+
+One dedicated inference thread per `Engine` owns a single resident
+`InferenceRuntime` for the configured `TSUMUGI_GGML_DEVICE`. The backend is
+created once at startup and the device is validated there: an unavailable
+backend fails load, never the first request. Every `analyze_prepared`
+request runs on that thread inside the runtime scope, so the cache survives
+whichever Tokio blocking thread submitted it. The HTTP design is unchanged:
+the single GPU permit still bounds in-flight inference, the rendezvous to
+the worker holds no queue, and `prepare` stays GGML-free.
+
+- Lazy first load, no repeat transfers: static weights are uploaded on
+  first use per weight (a cache miss uploads that weight exactly once,
+  running any layout transform a single time) and reused by every later
+  request (cache hits with no `tensor_set`). Nothing is eagerly uploaded
+  at load; a warm request transfers only request-specific inputs/scratch.
+- CPU semantics: `CPU` holds no shared backend and no residency.
+  Per-request CPU backends are created as before (several CPU heads run in
+  parallel with varying thread counts), and unscoped CLI use keeps the
+  previous per-request upload path on every backend.
+- `TSUMUGI_TIMINGS` evidence: each graph scope logs
+  `graph uploads <tensors> <bytes>; resident hits=.. misses=..
+  upload_bytes=.. retained=.. buffers=.. tensors=..`, and each request logs
+  its own delta line:
+  `inference: device=.. hits=+.. misses=+.. upload_bytes=+.. retained=..
+  buffers=.. tensors=..`.
+  A warm request therefore asserts request-by-request: zero new misses and
+  zero new upload bytes alongside steady retained totals.
+- VRAM-full is a clear error, never a fallback: resident allocation
+  failures (exhausted context, oversized weights, bind errors) surface as
+  per-analysis errors (HTTP 500 shape when all branches fail) with no
+  silent CPU fallback and no stale output.
+
 Example request:
 
 ```sh
@@ -206,3 +239,23 @@ still returns 200 (branch independence).
 validation, busy-permit (fills every admission permit of the default bound),
 and size-cap behavior. `live_serial_busy_is_503` covers the same 503 path
 with a `max-in-flight = 1` harness.
+
+### Engine residency regression
+
+The ignored `engine_resident_warm_reuses_weights` test in
+`crates/inference/src/api.rs` locks in the residency invariant against real
+bundles without touching HTTP: it loads the engine, runs the same
+genres+chords+section_genres selection over two different-length synthetic
+waveforms (30 s then 45 s, generated deterministically in-test, no audio
+fixtures), and asserts all three branches succeed on both runs while worker
+stats show first-run uploads (positive new misses/bytes) followed by a
+fully resident second run (no new misses/bytes, positive new hits). Stats
+are read through the crate-internal worker handle; no public stats surface
+was added and the response schema is unchanged. Missing bundles or a
+missing/non-GPU `TSUMUGI_GGML_DEVICE` fail loudly instead of skipping:
+
+```sh
+TSUMUGI_GGML_DEVICE=MTL0 \
+  TSUMUGI_TEST_REFINED=... TSUMUGI_TEST_GENRES=... TSUMUGI_TEST_CHORDS=... \
+  cargo test -p tsumugi-ggml -- --ignored engine_resident_warm_reuses_weights
+```

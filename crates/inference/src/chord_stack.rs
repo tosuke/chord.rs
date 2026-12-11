@@ -70,6 +70,8 @@ pub(crate) fn query_node(graph: &mut Builder<'_>, mut x: Node, batch: i64, steps
 }
 
 fn positions(graph: &mut Builder<'_>, length: i64, groups: i64) -> Node {
+    // Deliberately dynamic: request-dependent RoPE position ids (length and
+    // batch grouping vary per crop), not a model weight. Stays per-graph.
     let data: Vec<_> = (0..length * groups)
         .flat_map(|i| ((i % length) as i32).to_le_bytes())
         .collect();

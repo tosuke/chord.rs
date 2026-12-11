@@ -5,7 +5,7 @@ use crate::{
 };
 use rustfft::{FftPlanner, num_complex::Complex32};
 use crate::weights::{Dtype, TensorView};
-use std::{error::Error, f64::consts::PI};
+use std::{borrow::Cow, error::Error, f64::consts::PI};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const RATE: usize = 25600;
@@ -422,6 +422,10 @@ pub(crate) fn tokens_node<'a>(
         })
         .flat_map(f32::to_le_bytes)
         .collect();
+    // Deliberately dynamic: tiny static pitch convenience table (88x4 F32
+    // computed on the host), not a model weight. Kept as a per-graph input
+    // so the lower lane only caches real GGUF weights; the 1.4 KiB upload
+    // is negligible and request-independent shape keeps CPU fallback trivial.
     let pitch = g.input(&[4, 88], pitch_data);
     let pitch = g.linear(pitch, "notes.pitch_query.mlp.0", 4, 256)?;
     let pitch = g.linear(
@@ -481,17 +485,16 @@ fn time_tokens(
     name: &str,
 ) -> Result<Node> {
     let raw = g.tensor(&format!("{name}.weight"), &[256, features as i64, 4])?;
+    // Static time-token projection shard: the [256, features, 4] GGUF bytes
+    // are reordered once on cache miss; the GPU upload is then reused. The
+    // bias stays on the regular `weight` primitive.
+    let fullname = format!("{}{}{name}.weight", g.namespace, g.prefix);
+    let dims = [(4 * features) as i64, 256];
     let elem = raw.dtype().bytes();
-    let mut reordered = Vec::with_capacity(raw.data().len());
-    for out in 0..256 {
-        for tap in 0..4 {
-            for feature in 0..features {
-                let offset = ((out * features + feature) * 4 + tap) * elem;
-                reordered.extend_from_slice(&raw.data()[offset..offset + elem]);
-            }
-        }
-    }
-    let w = g.input_type(&[(4 * features) as i64, 256], reordered, raw.ggml_dtype());
+    let bytes = raw.data();
+    let w = g.constant_weight(&raw, &fullname, &dims, move || {
+        Cow::Owned(reorder_time_tokens_bytes(bytes, features, elem))
+    })?;
     let b = g.weight(&format!("{name}.bias"), &[256])?;
     unsafe {
         let x = ggml_add(g.ctx, ggml_mul_mat(g.ctx, w, x), b);
@@ -503,5 +506,36 @@ fn time_tokens(
             steps as i64,
             batch as i64,
         ))
+    }
+}
+
+/// Pure reorder for the static time-token shard: [256, features, 4] GGUF
+/// bytes into `[(4 * features), 256]` matmul layout. Called only inside the
+/// `constant_weight` cache-miss closure; unit-tested below.
+fn reorder_time_tokens_bytes(bytes: &[u8], features: usize, elem: usize) -> Vec<u8> {
+    let mut reordered = Vec::with_capacity(bytes.len());
+    for out in 0..256 {
+        for tap in 0..4 {
+            for feature in 0..features {
+                let offset = ((out * features + feature) * 4 + tap) * elem;
+                reordered.extend_from_slice(&bytes[offset..offset + elem]);
+            }
+        }
+    }
+    reordered
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reorder_time_tokens_bytes;
+
+    #[test]
+    fn time_tokens_reorder_matches_tap_major_layout() {
+        // [256, features=2, tap=4] with elem=1: out 0 tap 0 covers
+        // offsets 0 and 4, tap 1 covers 1 and 5, etc.
+        let raw: Vec<u8> = (0..256 * 2 * 4).map(|i| (i % 251) as u8).collect();
+        let out = reorder_time_tokens_bytes(&raw, 2, 1);
+        assert_eq!(out.len(), raw.len());
+        assert_eq!(&out[0..8], &[raw[0], raw[4], raw[1], raw[5], raw[2], raw[6], raw[3], raw[7]]);
     }
 }

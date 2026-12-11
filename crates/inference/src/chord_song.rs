@@ -341,6 +341,10 @@ impl ChordGraph {
             chord_front::stem_input_dims(batch, frames)
         };
         let dtype = GGML_TYPE_F32;
+        // Deliberately dynamic: all three slots hold request crops
+        // (HCQT/stem bands, beat/key conditioning). No static transformed
+        // weight lives in this constructor; stem/time/upsample shards are
+        // constant-cached at their own callsites (`chord_front`, `chords`).
         let input = g.input_slot(&shape, dtype);
         let bands = if stem {
             input

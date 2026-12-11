@@ -5,7 +5,7 @@ use crate::{
 };
 use half::bf16;
 use rustfft::{FftPlanner, num_complex::Complex32};
-use std::{error::Error, fs::File, path::Path};
+use std::{borrow::Cow, error::Error, fs::File, path::Path};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 pub const RATE: usize = 24_000;
@@ -210,21 +210,24 @@ fn frontend(g: &mut Builder<'_>, wave: &[f32], frames: i64, threads: i32) -> Res
     Ok(g.input(&[MEL, frames], mel_values))
 }
 
+// Deliberately dynamic: frontend log-mel values are request audio, and the
+// window/mel filter tables stay on the host for the CPU STFT. Rotary
+// cos/sin below are request-length trig tables. None are GGUF weights, so
+// they stay per-graph inputs and are never constant-cached.
+
 fn downsample(g: &mut Builder<'_>, x: Node, input: i64, output: i64, frames: i64) -> Result<Node> {
     let x = g.norm_eps(x, "down_norm", input, 1e-6)?;
     let source = g.tensor("down_conv.weight", &[output, input, 2])?;
-    // Reorder [output, channel, tap] to match the concatenated frames.
+    // Static down-projection shard: the [output, channel, tap] GGUF bytes are
+    // reordered once on cache miss; the GPU upload is then reused by the
+    // lower lane instead of re-reading per graph.
+    let name = format!("{}{}down_conv.weight", g.namespace, g.prefix);
+    let dims = [input * 2, output];
     let elem = source.dtype().bytes();
-    let mut matrix = Vec::with_capacity(source.data().len());
-    for out in 0..output {
-        for tap in 0..2 {
-            for channel in 0..input {
-                let offset = ((out * input + channel) * 2 + tap) as usize * elem;
-                matrix.extend_from_slice(&source.data()[offset..offset + elem]);
-            }
-        }
-    }
-    let w = g.input_type(&[input * 2, output], matrix, source.ggml_dtype());
+    let raw = source.data();
+    let w = g.constant_weight(&source, &name, &dims, move || {
+        Cow::Owned(reorder_downsample_bytes(raw, input, output, elem))
+    })?;
     let b = g.weight("down_conv.bias", &[output])?;
     let ctx = g.ctx;
     unsafe {
@@ -239,6 +242,22 @@ fn downsample(g: &mut Builder<'_>, x: Node, input: i64, output: i64, frames: i64
     }
 }
 
+/// Pure reorder for the static down-projection shard: [output, channel,
+/// tap] GGUF bytes into `[input * 2, output]` matmul layout. Called only
+/// inside the `constant_weight` cache-miss closure; unit-tested below.
+fn reorder_downsample_bytes(raw: &[u8], input: i64, output: i64, elem: usize) -> Vec<u8> {
+    let mut matrix = Vec::with_capacity(raw.len());
+    for out in 0..output {
+        for tap in 0..2 {
+            for channel in 0..input {
+                let offset = ((out * input + channel) * 2 + tap) as usize * elem;
+                matrix.extend_from_slice(&raw[offset..offset + elem]);
+            }
+        }
+    }
+    matrix
+}
+
 fn depthwise(
     g: &mut Builder<'_>,
     x: Node,
@@ -248,7 +267,13 @@ fn depthwise(
     kernel: i64,
 ) -> Result<Node> {
     let raw = g.tensor(&format!("{name}.weight"), &[width, 1, kernel])?;
-    let w = g.input_type(&[kernel, 1, 1, width], raw.data(), raw.ggml_dtype());
+    // Static depthwise kernel: same bytes/layout as GGUF, reinterpreted as
+    // [kernel, 1, 1, width] for the direct convolution. No transpose, so the
+    // cached closure borrows the source bytes.
+    let fullname = format!("{}{}{name}.weight", g.namespace, g.prefix);
+    let dims = [kernel, 1, 1, width];
+    let bytes = raw.data();
+    let w = g.constant_weight(&raw, &fullname, &dims, move || Cow::Borrowed(bytes))?;
     let ctx = g.ctx;
     unsafe {
         let x = ggml_cont(ctx, ggml_transpose(ctx, x));
@@ -368,8 +393,21 @@ fn conformer(g: &mut Builder<'_>, x: Node, cos: Node, sin: Node, frames: i64) ->
     let y = attention(g, norm, cos, sin, frames)?;
     let in_weights = g.tensor("conv.pointwise_in.weight", &[2 * D, D, 1])?;
     let out_weights = g.tensor("conv.pointwise_out.weight", &[D, D, 1])?;
-    let w_in = g.input_type(&[D, 2 * D], in_weights.data(), in_weights.ggml_dtype());
-    let w_out = g.input_type(&[D, D], out_weights.data(), out_weights.ggml_dtype());
+    // Static conformer pointwise projections: same GGUF bytes/layout,
+    // reinterpreted as matmul dims. No transpose, so the cached closures
+    // borrow the source bytes.
+    let in_name = format!("{}{}conv.pointwise_in.weight", g.namespace, g.prefix);
+    let out_name = format!("{}{}conv.pointwise_out.weight", g.namespace, g.prefix);
+    let in_dims = [D, 2 * D];
+    let out_dims = [D, D];
+    let in_bytes = in_weights.data();
+    let out_bytes = out_weights.data();
+    let w_in = g.constant_weight(&in_weights, &in_name, &in_dims, move || {
+        Cow::Borrowed(in_bytes)
+    })?;
+    let w_out = g.constant_weight(&out_weights, &out_name, &out_dims, move || {
+        Cow::Borrowed(out_bytes)
+    })?;
     unsafe {
         let x = ggml_add(ctx, x, y);
         let norm = g.norm(x, "conv.norm", D)?;
@@ -382,5 +420,28 @@ fn conformer(g: &mut Builder<'_>, x: Node, cos: Node, sin: Node, frames: i64) ->
         let y = ggml_mul_mat(ctx, w_out, ggml_gelu_erf(ctx, y));
         let x = feed_forward(g, ggml_add(ctx, x, y), "ffn2")?;
         g.norm(x, "final_norm", D)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reorder_downsample_bytes;
+
+    #[test]
+    fn downsample_reorder_matches_concatenated_frames() {
+        // [output=1, channel=2, tap=2] GGUF bytes into [input*2, output]
+        // layout: tap-major outer, channel inner per tap.
+        let raw = vec![10u8, 11, 20, 21];
+        assert_eq!(reorder_downsample_bytes(&raw, 2, 1, 1), vec![10, 20, 11, 21]);
+    }
+
+    #[test]
+    fn downsample_reorder_preserves_multibyte_elements() {
+        // F16-sized elements stay atomic through the reorder.
+        let raw = vec![1u8, 2, 3, 4, 5, 6, 7, 8];
+        assert_eq!(
+            reorder_downsample_bytes(&raw, 2, 1, 2),
+            vec![1, 2, 5, 6, 3, 4, 7, 8]
+        );
     }
 }

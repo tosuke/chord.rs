@@ -1,5 +1,5 @@
 use crate::ggml::*;
-use crate::weights::{Dtype, TensorView, Weights};
+use crate::weights::{TensorView, Weights};
 use std::{borrow::Cow, cell::Cell, error::Error};
 
 pub type Node = *mut Tensor;
@@ -107,10 +107,65 @@ impl<'a> Builder<'a> {
         if view.shape() != expected.as_slice() {
             return Err(format!("unexpected shape for {fullname}").into());
         }
-        match view.dtype() {
-            Dtype::F32 => Ok(self.input(dims, view.data())),
-            Dtype::F16 => Ok(self.input_type(dims, view.data(), GGML_TYPE_F16)),
+        // Persisted GPU path reuses the typed tensor without another upload;
+        // CPU and unscoped CLI fall back to per-request uploads below.
+        let bytes: &'a [u8] = view.data();
+        self.constant_weight(&view, name, dims, || Cow::Borrowed(bytes))
+    }
+
+    /// Transformed (or plain) weight with immutable GPU residency.
+    ///
+    /// * `source.dtype()` selects the persisted ggml dtype; `data()` must
+    ///   return bytes matching `dims` in that dtype (same check as uploads).
+    /// * cache key = (source mmap pointer/length, full
+    ///   `namespace + prefix + name`, ggml `dims`, dtype). Model callers must
+    ///   use invariant dims so the map stays bounded; inputs and scratch
+    ///   must use [`Builder::input`] and are never cached.
+    /// * the transform runs only on a miss; hits return the resident leaf
+    ///   with no `tensor_set`. Unscoped CLI (no runtime) and CPU still
+    ///   return a valid graph node via the normal upload path.
+    /// * the resident node is a cross-context immutable leaf
+    ///   (`data/buffer` pre-allocated), so the per-request allocator treats
+    ///   it as pre-allocated and never frees it early.
+    pub fn constant_weight(
+        &mut self,
+        source: &TensorView<'a>,
+        name: &str,
+        dims: &[i64],
+        data: impl FnOnce() -> Cow<'a, [u8]>,
+    ) -> Result<Node> {
+        let full = format!("{}{}{name}", self.namespace, self.prefix);
+        let dtype = source.ggml_dtype();
+        // Validate shape/dtype before any FFI on every path (CPU fallback
+        // included); `ggml_new_tensor` asserts would otherwise abort.
+        let expected = crate::ggml::resident::validate_shape(dims, dtype, &full)?;
+        let src_ptr = source.data().as_ptr() as usize;
+        let src_len = source.data().len();
+        if let Some(node) =
+            crate::ggml::resident::lookup(src_ptr, src_len, &full, dims, dtype, self.backend)
+        {
+            return Ok(node.as_ptr());
         }
+        let bytes = data();
+        if bytes.len() != expected {
+            return Err(format!(
+                "resident weight size mismatch for {full}: dims need {expected}, got {}",
+                bytes.len()
+            )
+            .into());
+        }
+        if let Some(result) = crate::ggml::resident::insert(
+            src_ptr,
+            src_len,
+            &full,
+            dims,
+            dtype,
+            &bytes,
+            self.backend,
+        ) {
+            return result.map(|node| node.as_ptr());
+        }
+        Ok(self.input_type(dims, bytes, dtype))
     }
 
     /// Weight node as F32 for elementwise ops: `mul`/`add` require equal
@@ -240,6 +295,8 @@ impl<'a> Builder<'a> {
         if flash + fallback > 0 && std::env::var_os("TSUMUGI_TIMINGS").is_some() {
             eprintln!("attention graph: {flash} flash, {fallback} matmul/softmax");
         }
+        let scope_tensors = self.uploads.len();
+        let scope_bytes: usize = self.uploads.iter().map(|(_, data)| data.len()).sum();
         unsafe {
             runner.allocate(outputs)?;
             for (tensor, data) in self.uploads {
@@ -247,6 +304,10 @@ impl<'a> Builder<'a> {
                 ggml_backend_tensor_set(tensor, data.as_ptr().cast(), 0, data.len());
             }
         }
+        // Per-scope evidence: graph uploads plus cumulative resident
+        // hits/misses/upload bytes and retained/buffer bytes, so a warm
+        // request shows zero new weight uploads.
+        crate::ggml::resident::eprintln_stats("graph", scope_tensors, scope_bytes);
         Ok(())
     }
 }

@@ -17,14 +17,15 @@
 //! (all 137 scores).
 
 use crate::{
-    audio::Audio, chord_decode, chord_song, genres,
+    audio::Audio,
+    chord_decode, chord_song, genres,
     refined::{
         annotations::{self, Annotations},
-        beat_decode,
-        encoder,
+        beat_decode, encoder,
         section::{self, SectionCapability},
     },
-    weights::Weights,
+    weights::{Index, Weights},
+    worker::InferenceWorker,
 };
 use std::{collections::BTreeMap, error::Error, path::PathBuf};
 
@@ -72,18 +73,41 @@ pub struct ModelPaths {
 
 /// Loaded inference engine.
 ///
-/// Bundles are mmap'd read-only at startup and every payload needed later
-/// (genres config, chords decoder, embedded section capability) is parsed
-/// and validated there, so a corrupt asset fails fast at load and requests
-/// only parse the small GGUF headers. All stored state is read-only, and
-/// `Mmap` itself is `Send + Sync`, so the engine shares freely across HTTP
-/// worker threads with no manual impls. Per-inference ggml runners are
-/// constructed inside [`Engine::analyze`].
+/// Bundles are mmap'd read-only for the engine lifetime and each header is
+/// parsed exactly once here into an owned [`Index`]; requests only borrow
+/// those directories with the still-mapped bytes, never re-parse. The
+/// genres config, chords decoder and embedded section capability are parsed
+/// here too, so a corrupt asset fails fast at load. All stored state is
+/// read-only, and `Mmap` plus `Index` are `Send + Sync`, so the engine
+/// shares freely across HTTP worker threads with no manual impls.
+/// Per-inference GGML work runs on one dedicated thread owning the resident
+/// [`crate::ggml::InferenceRuntime`]: [`Engine::analyze_prepared`] hands the
+/// whole request to that thread, so the backend cache survives whichever
+/// Tokio blocking thread submitted it. [`Engine::prepare`] stays GGML-free
+/// and callable concurrently from any thread.
+///
+/// Field order is load-bearing: `worker` (owning the resident runtime)
+/// drops before the mappings that back cache keys. `shared` holds every
+/// bundle and parsed payload behind one `Arc` so inference jobs moved to
+/// the dedicated thread own a `'static` reference without borrowing
+/// `&self` across threads; there is no back-reference from the worker to
+/// the engine, so no ownership cycle.
 pub struct Engine {
+    worker: InferenceWorker,
+    shared: std::sync::Arc<EngineShared>,
+}
+
+/// Immutable bundle mappings, once-parsed directories and validated
+/// payloads shared by all requests. Never touches the worker; safe to use
+/// from any thread concurrently with in-flight inference.
+struct EngineShared {
     threads: i32,
     refined: memmap2::Mmap,
     genres: memmap2::Mmap,
     chords: memmap2::Mmap,
+    refined_index: Index,
+    genres_index: Index,
+    chords_index: Index,
     genres_config: genres::Config,
     chords_decoder: chord_decode::Decoder,
     section: SectionCapability,
@@ -126,9 +150,15 @@ pub struct PreparedAnalysis {
 
 impl Engine {
     /// Load and validate bundles. Mmaps are read-only for the engine
-    /// lifetime; the genres config, chords decoder and embedded section
-    /// capability are parsed here so corrupt assets fail fast instead of at
-    /// first request (or, worse, per request in the hot path).
+    /// lifetime and each header is parsed exactly once here into an owned
+    /// [`Index`]; requests only borrow those directories with the
+    /// still-mapped bytes. The genres config, chords decoder and embedded
+    /// section capability are parsed here so corrupt assets fail fast
+    /// instead of at first request (or, worse, per request in the hot
+    /// path). The resident [`crate::ggml::InferenceRuntime`] is
+    /// constructed on the dedicated inference thread (startup handshake),
+    /// validating the configured device (`CPU` included) the same way
+    /// per-graph runners do.
     pub fn load(paths: ModelPaths, threads: i32) -> std::result::Result<Self, Box<dyn Error>> {
         if threads < 1 {
             return Err("threads must be positive".into());
@@ -138,12 +168,18 @@ impl Engine {
         let genres_map = unsafe { memmap2::Mmap::map(&std::fs::File::open(&paths.genres)?)? };
         let chords_map = unsafe { memmap2::Mmap::map(&std::fs::File::open(&paths.chords)?)? };
 
-        let refined_weights = Weights::parse(&refined)?;
+        // Once-parsed immutable directories: every request borrows these
+        // with the mappings above, never re-parses the headers.
+        let refined_index = Index::parse(&refined)?;
+        let genres_index = Index::parse(&genres_map)?;
+        let chords_index = Index::parse(&chords_map)?;
+
+        let refined_weights = Weights::from_index(&refined_index, &refined);
         refined_weights.check_bundle("sheetsage2-refined")?;
         let _: serde_json::Value = serde_json::from_str(&refined_weights.bundle_config()?)
             .map_err(|e| format!("invalid sheetsage2-refined bundle.config: {e}"))?;
 
-        let genres_weights = Weights::parse(&genres_map)?;
+        let genres_weights = Weights::from_index(&genres_index, &genres_map);
         genres_weights.check_bundle("tsumugi-genres")?;
         let genres_config: genres::Config = serde_json::from_str(&genres_weights.bundle_config()?)
             .map_err(|e| format!("invalid tsumugi-genres bundle.config: {e}"))?;
@@ -154,7 +190,7 @@ impl Engine {
             return Err("unsupported Tsumugi-Genres model architecture".into());
         }
 
-        let chords_weights = Weights::parse(&chords_map)?;
+        let chords_weights = Weights::from_index(&chords_index, &chords_map);
         chords_weights.check_bundle("tsumugi-chords")?;
         // Parsed once here; requests reuse it via `decode_with_decoder`.
         let chords_decoder = chord_decode::Decoder::from_bundle(&chords_weights)?;
@@ -183,15 +219,25 @@ impl Engine {
             decoding.transition_weight.to_string(),
         );
 
+        // Resident runtime on its dedicated thread; validates the device
+        // normally so an unavailable backend fails load, not first request.
+        let worker = InferenceWorker::spawn(threads)?;
+
         Ok(Self {
-            threads,
-            refined,
-            genres: genres_map,
-            chords: chords_map,
-            genres_config,
-            chords_decoder,
-            section,
-            provenance,
+            worker,
+            shared: std::sync::Arc::new(EngineShared {
+                threads,
+                refined,
+                genres: genres_map,
+                chords: chords_map,
+                refined_index,
+                genres_index,
+                chords_index,
+                genres_config,
+                chords_decoder,
+                section,
+                provenance,
+            }),
         })
     }
 
@@ -259,7 +305,62 @@ impl Engine {
     /// exactly because both derive from the stored original duration and
     /// reuse the same prepared waveforms without re-resampling or copying
     /// ready buffers into phases.
+    ///
+    /// The whole request runs on the dedicated inference thread inside the
+    /// resident runtime, so the backend cache survives whichever Tokio
+    /// blocking thread submitted it. The call rendezvous with capacity
+    /// zero (no queue); the HTTP single GPU permit keeps its semantics.
+    /// A failed worker never yields silent success: every requested branch
+    /// reports the worker error. [`Engine::prepare`] stays GGML-free and
+    /// never touches the worker.
+    ///
+    /// With `TSUMUGI_TIMINGS` set, each request logs its own residency
+    /// delta (hits/misses/upload bytes plus retained totals), so a warm
+    /// request is assertable request-by-request instead of only from
+    /// shutdown totals.
     pub fn analyze_prepared(&self, prepared: PreparedAnalysis) -> Report {
+        // The job owns a `'static` `Arc` clone plus the prepared buffers,
+        // so nothing borrows `&self` across threads; the `Arc` keeps the
+        // bundles alive until the worker finishes. Fallback facts are
+        // captured before the move for the dead-worker path.
+        let shared = std::sync::Arc::clone(&self.shared);
+        let fallback = WorkerFallback {
+            want_genres: prepared.want_genres,
+            want_chords: prepared.want_chords,
+            want_sections: prepared.want_sections,
+            duration_seconds: prepared.duration_seconds,
+            provenance: shared.provenance.clone(),
+        };
+        match self.worker.run(move |runtime| {
+            let before = runtime.stats();
+            let report =
+                runtime.run(|| EngineShared::analyze_prepared_inner(&shared, prepared));
+            let after = runtime.stats();
+            if std::env::var_os("TSUMUGI_TIMINGS").is_some() {
+                eprintln!(
+                    "inference: device={} hits=+{} misses=+{} upload_bytes=+{} retained={} buffers={} tensors={}",
+                    runtime.device(),
+                    after.hits.saturating_sub(before.hits),
+                    after.misses.saturating_sub(before.misses),
+                    after.upload_bytes.saturating_sub(before.upload_bytes),
+                    after.retained_bytes,
+                    after.buffer_bytes,
+                    after.tensors,
+                );
+            }
+            report
+        }) {
+            Ok(report) => report,
+            Err(message) => fallback.report(message),
+        }
+    }
+}
+
+impl EngineShared {
+    /// Inference body on borrowed shared state; runs on the dedicated
+    /// thread with the mappings and once-parsed directories alive via the
+    /// job-owned `Arc`.
+    fn analyze_prepared_inner(shared: &Self, prepared: PreparedAnalysis) -> Report {
         let want_genres = prepared.want_genres;
         let want_chords = prepared.want_chords;
         let want_sections = prepared.want_sections;
@@ -271,13 +372,13 @@ impl Engine {
             return Report {
                 schema_version: SCHEMA_VERSION,
                 duration_seconds,
-                provenance: self.provenance.clone(),
+                provenance: shared.provenance.clone(),
                 results,
                 errors,
             };
         }
 
-        let outcome = self.analyze_prepared_all(prepared);
+        let outcome = shared.analyze_prepared_all(prepared);
         match outcome.genres {
             Some(Ok(value)) => {
                 results.insert(Analysis::Genres.as_str().to_string(), value);
@@ -309,7 +410,7 @@ impl Engine {
         Report {
             schema_version: SCHEMA_VERSION,
             duration_seconds,
-            provenance: self.provenance.clone(),
+            provenance: shared.provenance.clone(),
             results,
             errors,
         }
@@ -324,24 +425,18 @@ impl Engine {
             mono_24k,
             stereo_25k6,
         } = prepared;
-        // The refined GGUF header is parsed once per request; the payload
-        // was validated at load and the mapping is immutable, so no bundle
-        // kind/config revalidation happens here.
-        let refined_weights = match Weights::parse(&self.refined) {
-            Ok(w) => w,
-            Err(e) => {
-                let msg = e.to_string();
-                return AllOutcome {
-                    genres: want_genres.then_some(Err(e_msg(msg.clone()))),
-                    chords: want_chords.then_some(Err(e_msg(msg.clone()))),
-                    sections: want_sections.then_some(Err(e_msg(msg))),
-                };
-            }
-        };
+        // Once-parsed immutable directories borrowed with the mappings;
+        // the payload was validated at load, so no bundle kind/config
+        // revalidation and no header re-parse happens here.
+        let refined_weights = Weights::from_index(&self.refined_index, &self.refined);
         let duration = duration_seconds.max(1.0 / encoder::RATE as f64);
 
-        let encode_layers =
-            plan_encode_layers(want_genres, want_chords, want_sections, &self.genres_config.layers);
+        let encode_layers = plan_encode_layers(
+            want_genres,
+            want_chords,
+            want_sections,
+            &self.genres_config.layers,
+        );
 
         // Prepared mono is the single owner: every branch below only borrows
         // it, never re-resamples or copies the ready buffer into phases.
@@ -355,18 +450,22 @@ impl Engine {
             };
         };
         let mut stereo_25k6 = stereo_25k6;
-        let all_states =
-            match encoder::encode_with_weights(&refined_weights, &mono, &encode_layers, self.threads) {
-                Ok(s) => s,
-                Err(e) => {
-                    let msg = e.to_string();
-                    return AllOutcome {
-                        genres: want_genres.then_some(Err(e_msg(msg.clone()))),
-                        chords: want_chords.then_some(Err(e_msg(msg.clone()))),
-                        sections: want_sections.then_some(Err(e_msg(msg))),
-                    };
-                }
-            };
+        let all_states = match encoder::encode_with_weights(
+            &refined_weights,
+            &mono,
+            &encode_layers,
+            self.threads,
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                let msg = e.to_string();
+                return AllOutcome {
+                    genres: want_genres.then_some(Err(e_msg(msg.clone()))),
+                    chords: want_chords.then_some(Err(e_msg(msg.clone()))),
+                    sections: want_sections.then_some(Err(e_msg(msg))),
+                };
+            }
+        };
         // Release the prepared mono right after the single shared encode so
         // its ownership is not retained across the long later stages; every
         // branch below borrows only `all_states`.
@@ -391,34 +490,25 @@ impl Engine {
         };
 
         // Genres first and independent of beat/melody: a shared head failure
-        // below must never suppress whole-song Genres. The genres header is
-        // parsed lazily so an unrequested chords bundle can never fail it.
+        // below must never suppress whole-song Genres. The borrowed
+        // directory view cannot fail; all validation happened at load.
         let mut outcome = AllOutcome {
             genres: None,
             chords: None,
             sections: None,
         };
-        let mut genres_weights_ok: Option<Weights<'_>> = None;
-        let mut genres_unavailable: Option<String> = None;
+        let mut genres_view: Option<Weights<'_>> = None;
         if want_genres || want_sections {
-            match Weights::parse(&self.genres) {
-                Ok(w) => {
-                    if want_genres {
-                        outcome.genres = Some(genre_scores(
-                            &self.genres_config,
-                            &w,
-                            &genre_subset,
-                            self.threads,
-                        ));
-                    }
-                    genres_weights_ok = Some(w);
-                }
-                Err(e) => {
-                    let msg = e.to_string();
-                    outcome.genres = want_genres.then_some(Err(e_msg(msg.clone())));
-                    genres_unavailable = Some(msg);
-                }
+            let view = Weights::from_index(&self.genres_index, &self.genres);
+            if want_genres {
+                outcome.genres = Some(genre_scores(
+                    &self.genres_config,
+                    &view,
+                    &genre_subset,
+                    self.threads,
+                ));
             }
+            genres_view = Some(view);
         }
 
         // One shared beat+melody pass for Chords and Sections only.
@@ -441,12 +531,8 @@ impl Engine {
                     if want_chords {
                         outcome.chords = Some(Err(e_msg(msg.clone())));
                     }
-                    if want_sections && genres_unavailable.is_none() {
+                    if want_sections {
                         outcome.sections = Some(Err(e_msg(msg)));
-                    } else if want_sections {
-                        outcome.sections = Some(Err(e_msg(
-                            genres_unavailable.clone().expect("genres failure"),
-                        )));
                     }
                     return outcome;
                 }
@@ -462,8 +548,12 @@ impl Engine {
             // fall through so a requested section still runs.
             match stereo_25k6.take() {
                 Some(stereo) => {
+                    // Borrowed chords directory; genres-only requests never
+                    // reach here, and the view itself cannot fail.
+                    let chords_weights = Weights::from_index(&self.chords_index, &self.chords);
                     outcome.chords = Some(self.chords_stage(
                         &refined_weights,
+                        &chords_weights,
                         stereo,
                         &ChordsStages {
                             states: &all_states,
@@ -475,35 +565,29 @@ impl Engine {
                     ));
                 }
                 None => {
-                    outcome.chords = Some(Err(e_msg(
-                        "missing prepared stereo waveform".to_string(),
-                    )));
+                    outcome.chords =
+                        Some(Err(e_msg("missing prepared stereo waveform".to_string())));
                 }
             }
         }
 
         if want_sections {
-            if let Some(genres_err) = genres_unavailable.clone() {
-                outcome.sections = Some(Err(e_msg(format!(
-                    "genres bundle unavailable for section scoring: {genres_err}"
-                ))));
-            } else {
-                let shared = shared_beats.as_ref().expect("beats for sections");
-                let genres_weights = genres_weights_ok.as_ref().expect("genres parsed");
-                let capability = &self.section;
-                outcome.sections = Some(self.sections_stage(
-                    genres_weights,
-                    &genre_subset,
-                    &all_states,
-                    &SectionBeats {
-                        beats: &shared.beats,
-                        downbeats: &shared.downbeats,
-                        melody: shared.melody.clone(),
-                        duration,
-                    },
-                    capability,
-                ));
-            }
+            let shared = shared_beats.as_ref().expect("beats for sections");
+            let genres_weights = genres_view.as_ref().expect("genres borrowed");
+            let capability = &self.section;
+            outcome.sections = Some(self.sections_stage(
+                &refined_weights,
+                genres_weights,
+                &genre_subset,
+                &all_states,
+                &SectionBeats {
+                    beats: &shared.beats,
+                    downbeats: &shared.downbeats,
+                    melody: shared.melody.clone(),
+                    duration,
+                },
+                capability,
+            ));
         }
 
         outcome
@@ -519,13 +603,13 @@ impl Engine {
     fn chords_stage(
         &self,
         refined_weights: &Weights<'_>,
+        chords_weights: &Weights<'_>,
         stereo: [Vec<f32>; 2],
         stages: &ChordsStages<'_>,
     ) -> Result<serde_json::Value> {
-        // Lazy chords header parse: genres-only requests never touch it.
-        let chords_weights = Weights::parse(&self.chords)?;
-        let harmony =
-            annotations::harmony_logits(refined_weights, stages.states, self.threads)?;
+        // Both views borrow load-time directories; genres-only requests
+        // never reach here.
+        let harmony = annotations::harmony_logits(refined_weights, stages.states, self.threads)?;
         let keys = annotations::keys_strict(
             refined_weights,
             &annotations::KeyStageInputs {
@@ -546,7 +630,7 @@ impl Engine {
         };
         // Prepared stereo 25.6 kHz moves in by ownership with channel
         // layout preserved by the caller; no re-resampling here.
-        let values = chord_song::logits(&chords_weights, stereo, &info, self.threads)?;
+        let values = chord_song::logits(chords_weights, stereo, &info, self.threads)?;
         let chords = chord_song::decode_with_decoder(&self.chords_decoder, &values, &info)?;
         Ok(serde_json::json!({
             "duration": info.duration,
@@ -564,6 +648,7 @@ impl Engine {
     /// are not merged) with all 137 genre scores from the shared head.
     fn sections_stage(
         &self,
+        refined_weights: &Weights<'_>,
         genres_weights: &Weights<'_>,
         genre_subset: &[&[f32]],
         all_states: &[Vec<f32>],
@@ -591,9 +676,12 @@ impl Engine {
             downbeats: beats.downbeats.to_vec(),
             duration: beats.duration,
         };
-        let refined_weights = Weights::parse(&self.refined)?;
-        let sections =
-            section::run(&refined_weights, &inputs, capability.decoding(), self.threads)?;
+        let sections = section::run(
+            refined_weights,
+            &inputs,
+            capability.decoding(),
+            self.threads,
+        )?;
         // Score each preserved interval with the shared genres head.
         let mut out = Vec::with_capacity(sections.len());
         for section in &sections {
@@ -688,6 +776,41 @@ struct AllOutcome {
     sections: Option<Result<serde_json::Value>>,
 }
 
+/// Captured request facts for the worker-failure path. If the dedicated
+/// thread is gone the job closure never runs, so [`Engine::analyze_prepared`]
+/// builds an explicit per-branch error report here instead of yielding
+/// silent success (no results, every requested branch errors).
+struct WorkerFallback {
+    want_genres: bool,
+    want_chords: bool,
+    want_sections: bool,
+    duration_seconds: f64,
+    provenance: BTreeMap<String, String>,
+}
+
+impl WorkerFallback {
+    fn report(self, message: String) -> Report {
+        let results = BTreeMap::new();
+        let mut errors = BTreeMap::new();
+        if self.want_genres {
+            errors.insert(Analysis::Genres.as_str().to_string(), message.clone());
+        }
+        if self.want_chords {
+            errors.insert(Analysis::Chords.as_str().to_string(), message.clone());
+        }
+        if self.want_sections {
+            errors.insert(Analysis::SectionGenres.as_str().to_string(), message);
+        }
+        Report {
+            schema_version: SCHEMA_VERSION,
+            duration_seconds: self.duration_seconds,
+            provenance: self.provenance,
+            results,
+            errors,
+        }
+    }
+}
+
 fn e_msg(message: String) -> Box<dyn Error> {
     message.into()
 }
@@ -737,8 +860,7 @@ fn pool_layer_groups(states_25: &[Vec<f32>], frames: usize) -> [Vec<f32>; 3] {
                 for state in states_25.iter().take(hi).skip(lo) {
                     sum += state[f * encoder::WIDTH + c];
                 }
-                out[f * encoder::WIDTH + c] =
-                    half::f16::from_f32(sum / (hi - lo) as f32).to_f32();
+                out[f * encoder::WIDTH + c] = half::f16::from_f32(sum / (hi - lo) as f32).to_f32();
             }
         }
     }
@@ -770,7 +892,8 @@ fn section_genres_json(
     if scores.iter().any(|s| !s.is_finite()) {
         return Err("the genre graph returned a nonfinite probability".into());
     }
-    let mut paired: Vec<(&genres::Genre, f32)> = catalog.iter().zip(scores.iter().copied()).collect();
+    let mut paired: Vec<(&genres::Genre, f32)> =
+        catalog.iter().zip(scores.iter().copied()).collect();
     paired.sort_by(|(_, a), (_, b)| b.total_cmp(a));
     let list: Vec<serde_json::Value> = paired
         .into_iter()
@@ -841,6 +964,47 @@ mod tests {
         // spawn_blocking: this must hold with no manual unsafe impls.
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<Engine>();
+    }
+
+    #[test]
+    fn worker_failure_reports_branch_errors_without_results() {
+        // A dead worker never yields silent success: every requested
+        // branch errors, nothing lands in `results`, and provenance plus
+        // duration survive.
+        let fallback = WorkerFallback {
+            want_genres: true,
+            want_chords: true,
+            want_sections: true,
+            duration_seconds: 2.5,
+            provenance: BTreeMap::from([("refined_bundle".into(), "x".into())]),
+        };
+        let report = fallback.report("inference worker is unavailable".to_string());
+        assert!(report.results.is_empty());
+        for key in ["genres", "chords", "section_genres"] {
+            assert_eq!(
+                report.errors.get(key).map(String::as_str),
+                Some("inference worker is unavailable"),
+                "missing error for {key}"
+            );
+        }
+        assert_eq!(report.duration_seconds, 2.5);
+        assert_eq!(
+            report.provenance.get("refined_bundle").map(String::as_str),
+            Some("x")
+        );
+
+        // Unrequested branches stay absent instead of erroring.
+        let fallback = WorkerFallback {
+            want_genres: true,
+            want_chords: false,
+            want_sections: false,
+            duration_seconds: 1.0,
+            provenance: BTreeMap::new(),
+        };
+        let report = fallback.report("gone".to_string());
+        assert!(report.results.is_empty());
+        assert_eq!(report.errors.len(), 1);
+        assert!(report.errors.contains_key("genres"));
     }
 
     #[test]
@@ -918,8 +1082,7 @@ mod tests {
         let mono_audio = Audio::from_interleaved(samples.clone(), 1, rate).unwrap();
         let mono = mono_audio.mono(crate::refined::encoder::RATE);
         // Length follows the shared resampler convention.
-        let expected_mono_len =
-            (frames * crate::refined::encoder::RATE).div_ceil(rate);
+        let expected_mono_len = (frames * crate::refined::encoder::RATE).div_ceil(rate);
         assert_eq!(mono.len(), expected_mono_len);
         let stereo = mono_audio.stereo(25600);
         assert_eq!(stereo[0], stereo[1], "mono input duplicates lanes");
@@ -968,4 +1131,123 @@ mod tests {
     // Staged-vs-direct equivalence with real bundles is covered by parent
     // before/after HTTP comparisons; the normal package suite stays
     // model-free with no machine-specific paths or silent skips.
+
+    /// Deterministic synthetic stereo song: a chord-like tone mixture with
+    /// a steady percussive pulse so beat/chord/section stages have timing
+    /// to chew on. Fully deterministic (no RNG, no fixtures) with the
+    /// requested duration; the engine regression below runs two different
+    /// lengths through the same selection.
+    fn synth_song(seconds: u64) -> Audio {
+        let rate = 44_100usize;
+        let frames = seconds as usize * rate;
+        let mut samples = Vec::with_capacity(frames * 2);
+        for i in 0..frames {
+            let t = i as f64 / rate as f64;
+            // Four-bar loop of root movement (A2/F2/C3/G2) with harmonics.
+            let bar = ((t / 2.0) as usize) % 4;
+            let root = [110.0, 87.31, 130.81, 98.0][bar];
+            let tone = (2.0 * std::f64::consts::PI * root * t).sin()
+                + 0.5 * (2.0 * std::f64::consts::PI * root * 2.0 * t).sin()
+                + 0.25 * (2.0 * std::f64::consts::PI * root * 3.0 * t).sin();
+            // Percussive pulse every 0.5 s with alternating accent.
+            let beat_phase = (t * 2.0).fract();
+            let accent = if ((t * 2.0) as usize).is_multiple_of(4) { 1.0 } else { 0.6 };
+            let click = (-beat_phase * 40.0).exp() * accent;
+            let left = 0.3 * tone + 0.4 * click;
+            let right = 0.3 * (2.0 * std::f64::consts::PI * root * 1.5 * t).sin()
+                + 0.4 * click;
+            samples.push(left as f32);
+            samples.push(right as f32);
+        }
+        Audio::from_interleaved(samples, 2, rate).expect("synthetic song")
+    }
+
+    /// Opt-in real-model residency regression (ignored by default).
+    ///
+    /// Loads real bundles, runs the same three-analysis selection over two
+    /// different-length synthetic waveforms, and asserts the resident
+    /// weight behavior: the first request uploads weights (positive new
+    /// misses/bytes) while the second request with a different waveform
+    /// length reuses them (no new misses/bytes, positive new hits), with
+    /// all three branches succeeding on both runs. Stats are read through
+    /// the crate-internal worker handle; no public stats surface is added.
+    ///
+    /// Requires an explicit GPU backend plus bundle fixtures; missing
+    /// inputs fail loudly instead of skipping silently:
+    ///
+    /// ```sh
+    /// TSUMUGI_GGML_DEVICE=MTL0 \
+    ///   TSUMUGI_TEST_REFINED=<refined>.gguf TSUMUGI_TEST_GENRES=<genres>.gguf \
+    ///   TSUMUGI_TEST_CHORDS=<chords>.gguf \
+    ///   cargo test -p tsumugi-ggml -- --ignored engine_resident_warm_reuses_weights
+    /// ```
+    #[test]
+    #[ignore = "needs real bundles and an explicit GPU backend (see doc comment)"]
+    fn engine_resident_warm_reuses_weights() {
+        let device = std::env::var("TSUMUGI_GGML_DEVICE").expect(
+            "set TSUMUGI_GGML_DEVICE to an explicit GPU backend (e.g. MTL0), not CPU",
+        );
+        assert_ne!(device, "CPU", "this regression requires a GPU backend");
+        let paths = ModelPaths {
+            refined: std::env::var("TSUMUGI_TEST_REFINED")
+                .expect("set TSUMUGI_TEST_REFINED to the refined bundle path")
+                .into(),
+            genres: std::env::var("TSUMUGI_TEST_GENRES")
+                .expect("set TSUMUGI_TEST_GENRES to the genres bundle path")
+                .into(),
+            chords: std::env::var("TSUMUGI_TEST_CHORDS")
+                .expect("set TSUMUGI_TEST_CHORDS to the chords bundle path")
+                .into(),
+        };
+        let engine = Engine::load(paths, 2).expect("load bundles");
+        let selection = [Analysis::Genres, Analysis::Chords, Analysis::SectionGenres];
+        let stats = || {
+            engine
+                .worker
+                .run(|runtime| runtime.stats())
+                .expect("worker stats")
+        };
+
+        let before = stats();
+        let first = engine.analyze(&synth_song(30), &selection);
+        let mid = stats();
+        // Different waveform length, same selection: request-dependent
+        // shapes change while every static weight reuses its resident copy.
+        let second = engine.analyze(&synth_song(45), &selection);
+        let after = stats();
+
+        for (name, report) in [("first", &first), ("second", &second)] {
+            for key in ["genres", "chords", "section_genres"] {
+                assert!(
+                    report.results.contains_key(key),
+                    "{name} report is missing branch {key}: errors={:?}",
+                    report.errors
+                );
+            }
+            assert!(
+                report.errors.is_empty(),
+                "{name} report has branch errors: {:?}",
+                report.errors
+            );
+            let genres = report.results["genres"]["genres"]
+                .as_array()
+                .expect("whole-song genre list");
+            assert_eq!(genres.len(), 137, "{name} report genre count");
+        }
+
+        // First request uploads weights exactly once per used weight.
+        assert!(mid.misses > before.misses, "first run uploaded no weights");
+        assert!(
+            mid.upload_bytes > before.upload_bytes,
+            "first run transferred no weight bytes"
+        );
+        // Second request transfers nothing new and hits the resident set.
+        assert_eq!(after.misses, mid.misses, "second run missed new weights");
+        assert_eq!(
+            after.upload_bytes, mid.upload_bytes,
+            "second run transferred new weight bytes"
+        );
+        assert!(after.hits > mid.hits, "second run recorded no hits");
+        assert!(after.hits > 0, "resident hits must be positive");
+    }
 }

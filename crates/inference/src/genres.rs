@@ -6,7 +6,7 @@ use crate::{
     graph::{Builder, Node, f32_le_bytes},
 };
 use serde::Deserialize;
-use std::{error::Error, fs::File, mem::size_of, path::Path};
+use std::{borrow::Cow, error::Error, fs::File, mem::size_of, path::Path};
 
 const WIDTH: i64 = 1024;
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -169,23 +169,33 @@ impl Builder<'_> {
         length: i64,
     ) -> Result<Node> {
         let packed = self.tensor("attn.in_proj_weight", &[3 * width, width])?;
-        let packed_w = packed.data();
         let bias_view = self.tensor("attn.in_proj_bias", &[3 * width])?;
-        let packed_b = bias_view.data();
-        let wsplit = |size: i64| {
-            let bytes = size as usize * packed.dtype().bytes();
-            index * bytes..(index + 1) * bytes
-        };
-        let bsplit = |size: i64| {
-            let bytes = size as usize * bias_view.dtype().bytes();
-            index * bytes..(index + 1) * bytes
-        };
-        let w = self.input_type(
-            &[width, width],
-            &packed_w[wsplit(width * width)],
-            packed.ggml_dtype(),
+        // Static split-projection shards: each q/k/v slice borrows its byte
+        // range from the packed GGUF tensor. The explicit `#index` part keeps
+        // the three shards distinct under the same source identity; no
+        // transpose, so the cached closures borrow without allocating.
+        let weight_name = format!(
+            "{}{}attn.in_proj_weight#{index}",
+            self.namespace, self.prefix
         );
-        let b = self.input_type(&[width], &packed_b[bsplit(width)], bias_view.ggml_dtype());
+        let bias_name = format!(
+            "{}{}attn.in_proj_bias#{index}",
+            self.namespace, self.prefix
+        );
+        let w_elem = packed.dtype().bytes();
+        let b_elem = bias_view.dtype().bytes();
+        let packed_w = packed.data();
+        let packed_b = bias_view.data();
+        let w_range = proj_shard_range(index, (width * width) as usize, w_elem);
+        let b_range = proj_shard_range(index, width as usize, b_elem);
+        let w_dims = [width, width];
+        let b_dims = [width];
+        let w = self.constant_weight(&packed, &weight_name, &w_dims, move || {
+            Cow::Borrowed(&packed_w[w_range])
+        })?;
+        let b = self.constant_weight(&bias_view, &bias_name, &b_dims, move || {
+            Cow::Borrowed(&packed_b[b_range])
+        })?;
         unsafe {
             let p = ggml_add(self.ctx, ggml_mul_mat(self.ctx, w, x), b);
             let heads = ggml_reshape_3d(self.ctx, p, width / heads, heads, length);
@@ -350,6 +360,13 @@ pub fn scores_for_range(
     scores_from_features(config, weights, features, threads)
 }
 
+/// Pure byte-range helper for the static q/k/v split shards: shard `index`
+/// covers `count` elements of `elem` bytes each. Called to build the
+/// `constant_weight` cache-miss borrow; unit-tested below.
+fn proj_shard_range(index: usize, count: usize, elem: usize) -> std::ops::Range<usize> {
+    index * count * elem..(index + 1) * count * elem
+}
+
 /// Score pre-pooled `[layers, seconds, 1024]` F32 features.
 pub fn scores_from_features(
     config: &Config,
@@ -360,4 +377,20 @@ pub fn scores_from_features(
     let mut graph = GenreGraph::new(config, weights, features, threads)?;
     graph.compute()?;
     Ok(graph.scores())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::proj_shard_range;
+
+    #[test]
+    fn proj_shards_partition_without_overlap() {
+        // Three q/k/v shards of `count` F32 elements each tile the packed
+        // tensor exactly; the explicit `#index` cache names match these ranges.
+        let count = 4usize;
+        let ranges: Vec<_> = (0..3).map(|i| proj_shard_range(i, count, 4)).collect();
+        assert_eq!(ranges, vec![0..16, 16..32, 32..48]);
+        assert_eq!(ranges[0].start, 0);
+        assert_eq!(ranges[2].end, 3 * count * 4);
+    }
 }

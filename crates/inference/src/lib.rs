@@ -23,6 +23,9 @@ pub mod refined;
 // They stay crate-private; the CLI and server only use the typed wrappers.
 mod ggml;
 mod graph;
+// Dedicated single-thread GGML executor owning the resident runtime.
+// Crate-private: only `api::Engine` uses it; no public API change.
+mod worker;
 // CPU probability helpers shared by beat/chord/annotation/section decoders.
 // Crate-private by design: no broad public utilities.
 pub(crate) mod numerics;

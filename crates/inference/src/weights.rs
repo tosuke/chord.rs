@@ -1,5 +1,13 @@
-use gguf_rs_lib::{prelude::GGUFFileReader, tensor::TensorType};
-use std::{error::Error, io::Cursor};
+use gguf_rs_lib::{
+    prelude::{GGUFFileReader, Metadata},
+    tensor::{TensorInfo, TensorType},
+};
+use std::{
+    borrow::Cow,
+    collections::HashMap,
+    error::Error,
+    io::Cursor,
+};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -44,11 +52,7 @@ impl<'a> TensorView<'a> {
             )
             .into());
         }
-        Ok(Self {
-            dtype,
-            shape,
-            data,
-        })
+        Ok(Self { dtype, shape, data })
     }
 
     pub fn dtype(&self) -> Dtype {
@@ -134,23 +138,95 @@ pub const REFINED_SECTION_PREFIX: &str = "section.";
 /// layout: every model input is a self-contained distribution bundle that
 /// embeds its config (plus the Chords decoder) as GGUF metadata;
 /// see `bundle_kind`.
+///
+/// Once-parsed bundle directory. The GGUF header (metadata plus tensor
+/// descriptors) is parsed exactly once per bundle at [`Engine::load`] time
+/// into an owned [`Index`]; every request then borrows that index through
+/// [`Weights::from_index`] with the still-mapped bytes. [`Weights::parse`]
+/// stays for one-shot CLI/debug uses and simply owns its index inline.
+///
+/// Crate-private: only the engine owns indices; model callers and the CLI
+/// keep using [`Weights`]. The owned mapping plus its index travel together
+/// as engine state, never as separate public pieces.
+#[derive(Clone, Debug)]
+pub(crate) struct Index {
+    metadata: Metadata,
+    tensors: Vec<TensorInfo>,
+    // O(1) by-name lookup mirroring `GGUFFileReader::tensor_name_index`:
+    // positions into `tensors`, so the request hot path never scans.
+    by_name: HashMap<String, usize>,
+    data_offset: u64,
+}
+
+impl Index {
+    /// Parse the GGUF header once and retain owned metadata plus tensor
+    /// descriptors. The tensor payload stays in the caller-owned mapping;
+    /// only the small directory is cloned out of the reader.
+    pub(crate) fn parse(bytes: &[u8]) -> Result<Self> {
+        if !bytes.starts_with(b"GGUF") {
+            return Err("expected a GGUF file".into());
+        }
+        let reader = GGUFFileReader::new(Cursor::new(bytes))?;
+        let tensors = reader.tensor_infos().to_vec();
+        let mut by_name = HashMap::with_capacity(tensors.len());
+        for (position, info) in tensors.iter().enumerate() {
+            by_name.entry(info.name().to_string()).or_insert(position);
+        }
+        Ok(Self {
+            metadata: reader.metadata().clone(),
+            tensors,
+            by_name,
+            data_offset: reader.tensor_data_offset(),
+        })
+    }
+
+    /// Borrowed GGUF metadata retained from load time.
+    pub(crate) fn metadata(&self) -> &Metadata {
+        &self.metadata
+    }
+
+    /// File offset where the tensor payload begins.
+    pub(crate) fn tensor_data_offset(&self) -> u64 {
+        self.data_offset
+    }
+
+    /// Descriptor lookup without re-parsing the header.
+    pub(crate) fn get_tensor_info(&self, name: &str) -> Option<&TensorInfo> {
+        self.by_name.get(name).and_then(|&position| self.tensors.get(position))
+    }
+
+    /// Number of tensors recorded in the bundle.
+    pub(crate) fn tensor_count(&self) -> usize {
+        self.tensors.len()
+    }
+}
+
 pub struct Weights<'a> {
-    header: GGUFFileReader<Cursor<&'a [u8]>>,
+    index: Cow<'a, Index>,
     bytes: &'a [u8],
 }
 
 impl<'a> Weights<'a> {
     pub fn parse(bytes: &'a [u8]) -> Result<Self> {
-        if !bytes.starts_with(b"GGUF") {
-            return Err("expected a GGUF file".into());
+        Ok(Self {
+            index: Cow::Owned(Index::parse(bytes)?),
+            bytes,
+        })
+    }
+
+    /// Borrow a load-time [`Index`] with the still-mapped bytes. This is
+    /// the request hot-path constructor: no header re-parse, just a borrow
+    /// of the immutable bundle directory plus its mapping.
+    pub(crate) fn from_index(index: &'a Index, bytes: &'a [u8]) -> Self {
+        Self {
+            index: Cow::Borrowed(index),
+            bytes,
         }
-        let header = GGUFFileReader::new(Cursor::new(bytes))?;
-        Ok(Self { header, bytes })
     }
 
     pub fn tensor(&self, name: &str, shape: &[i64]) -> Result<TensorView<'a>> {
         let info = self
-            .header
+            .index
             .get_tensor_info(name)
             .ok_or_else(|| format!("missing GGUF tensor {name}"))?;
         let shape: Vec<usize> = shape
@@ -181,7 +257,7 @@ impl<'a> Weights<'a> {
             .iter()
             .try_fold(dtype.bytes(), |acc, &d| acc.checked_mul(d))
             .ok_or("GGUF tensor size overflow")?;
-        let offset = usize::try_from(self.header.tensor_data_offset())?
+        let offset = usize::try_from(self.index.tensor_data_offset())?
             .checked_add(usize::try_from(info.data_offset())?)
             .ok_or("GGUF tensor offset overflow")?;
         let end = offset
@@ -192,7 +268,7 @@ impl<'a> Weights<'a> {
     }
 
     fn metadata_string(&self, key: &str) -> Option<String> {
-        self.header.metadata().get_string(key).map(str::to_string)
+        self.index.metadata().get_string(key).map(str::to_string)
     }
 
     /// Bundle kind recorded in `bundle.kind`. Every model file the runtime
@@ -221,11 +297,11 @@ impl<'a> Weights<'a> {
         if kind != want {
             return Err(format!("expected a {want} GGUF bundle, found {kind}").into());
         }
-        match self.header.metadata().get(KEY_FORMAT) {
+        match self.index.metadata().get(KEY_FORMAT) {
             Some(value) => {
-                let version = value.as_u64().or_else(|| {
-                    value.as_i64().and_then(|v| u64::try_from(v).ok())
-                });
+                let version = value
+                    .as_u64()
+                    .or_else(|| value.as_i64().and_then(|v| u64::try_from(v).ok()));
                 if version != Some(u64::from(BUNDLE_FORMAT_VERSION)) {
                     return Err(format!(
                         "unsupported {want} bundle format version {version:?} (want {})",
@@ -262,21 +338,21 @@ impl<'a> Weights<'a> {
 
     /// Whether a tensor name exists in the bundle.
     pub fn has_tensor(&self, name: &str) -> bool {
-        self.header.get_tensor_info(name).is_some()
+        self.index.get_tensor_info(name).is_some()
     }
 
     /// Bundle format version (`bundle.format_version`), if present.
     pub fn bundle_format_version(&self) -> Option<u64> {
-        self.header.metadata().get(KEY_FORMAT).and_then(|value| {
-            value.as_u64().or_else(|| {
-                value.as_i64().and_then(|v| u64::try_from(v).ok())
-            })
+        self.index.metadata().get(KEY_FORMAT).and_then(|value| {
+            value
+                .as_u64()
+                .or_else(|| value.as_i64().and_then(|v| u64::try_from(v).ok()))
         })
     }
 
     /// Number of tensors in the file.
     pub fn tensor_count(&self) -> usize {
-        self.header.tensor_count()
+        self.index.tensor_count()
     }
 
     /// GGUF `general.architecture` (e.g. `sheetsage2` for the base encoder
@@ -311,15 +387,11 @@ mod tests {
             .add_metadata(KEY_BUNDLE, MetadataValue::String(kind.to_string()))
             .add_metadata(KEY_FORMAT, MetadataValue::U32(BUNDLE_FORMAT_VERSION))
             .add_metadata(KEY_REPO, MetadataValue::String("test/repo".to_string()))
-            .add_metadata(
-                KEY_REVISION,
-                MetadataValue::String("main".to_string()),
-            )
+            .add_metadata(KEY_REVISION, MetadataValue::String("main".to_string()))
             .add_metadata(KEY_COMMIT, MetadataValue::String("abc123".to_string()))
             .add_metadata(KEY_CONFIG, MetadataValue::String(config.to_string()));
         if let Some(decoder) = decoder {
-            builder = builder
-                .add_metadata(KEY_DECODER, MetadataValue::String(decoder.to_string()));
+            builder = builder.add_metadata(KEY_DECODER, MetadataValue::String(decoder.to_string()));
         }
         for (name, dims, values) in tensors {
             builder = builder
@@ -341,13 +413,19 @@ mod tests {
         );
         let weights = Weights::parse(&bytes).expect("parse");
         assert_eq!(
-            weights.check_bundle("tsumugi-genres").expect("check").as_deref(),
+            weights
+                .check_bundle("tsumugi-genres")
+                .expect("check")
+                .as_deref(),
             Some("tsumugi-genres")
         );
         assert_eq!(weights.bundle_config().expect("config"), config);
         assert!(weights.bundle_decoder().is_err());
         let (repo, revision, commit) = weights.bundle_source();
-        assert_eq!((repo.as_str(), revision.as_str(), commit.as_str()), ("test/repo", "main", "abc123"));
+        assert_eq!(
+            (repo.as_str(), revision.as_str(), commit.as_str()),
+            ("test/repo", "main", "abc123")
+        );
         let view = weights.tensor("member0.queries", &[2, 2]).expect("tensor");
         assert_eq!(view.shape(), &[2, 2]);
     }
@@ -363,7 +441,10 @@ mod tests {
         );
         let weights = Weights::parse(&bytes).expect("parse");
         assert_eq!(
-            weights.check_bundle("tsumugi-chords").expect("check").as_deref(),
+            weights
+                .check_bundle("tsumugi-chords")
+                .expect("check")
+                .as_deref(),
             Some("tsumugi-chords")
         );
         assert_eq!(weights.bundle_decoder().expect("decoder"), decoder);
@@ -391,7 +472,76 @@ mod tests {
             .expect("build");
         let weights = Weights::parse(&bytes).expect("parse");
         assert_eq!(weights.bundle_kind(), None);
-        assert!(weights.check_bundle("tsumugi-genres").expect("check").is_none());
+        assert!(
+            weights
+                .check_bundle("tsumugi-genres")
+                .expect("check")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn index_parse_matches_weights_view() {
+        // The load-time directory carries the same metadata and tensor
+        // descriptors as a one-shot parse, so request views built with
+        // `from_index` need no header re-parse.
+        let config = r#"{"weights":"genres.safetensors","genres":[]}"#;
+        let bytes = build_bundle(
+            "tsumugi-genres",
+            config,
+            None,
+            vec![
+                ("member0.queries", vec![2, 2], vec![1.0, 2.0, 3.0, 4.0]),
+                ("member1.queries", vec![2], vec![5.0, 6.0]),
+            ],
+        );
+        let index = Index::parse(&bytes).expect("index");
+        assert_eq!(index.tensor_count(), 2);
+        // The by-name map resolves every retained descriptor, so lookups
+        // stay O(1) like the reader's own name index instead of scanning.
+        for name in ["member0.queries", "member1.queries"] {
+            assert!(index.get_tensor_info(name).is_some(), "missing {name}");
+        }
+        assert!(index.get_tensor_info("missing").is_none());
+        let borrowed = Weights::from_index(&index, &bytes);
+        assert_eq!(borrowed.tensor_count(), 2);
+        assert!(borrowed.has_tensor("member0.queries"));
+        assert!(borrowed.has_tensor("member1.queries"));
+        assert_eq!(borrowed.bundle_config().expect("config"), config);
+        assert_eq!(
+            borrowed
+                .check_bundle("tsumugi-genres")
+                .expect("check")
+                .as_deref(),
+            Some("tsumugi-genres")
+        );
+        let view = borrowed.tensor("member0.queries", &[2, 2]).expect("tensor");
+        assert_eq!(view.shape(), &[2, 2]);
+        assert_eq!(view.as_f32(), vec![1.0, 2.0, 3.0, 4.0]);
+        // A one-shot parse over the same bytes agrees on the payload.
+        let owned = Weights::parse(&bytes).expect("parse");
+        assert_eq!(
+            owned
+                .tensor("member0.queries", &[2, 2])
+                .expect("tensor")
+                .as_f32(),
+            view.as_f32()
+        );
+    }
+
+    #[test]
+    fn index_rejects_non_gguf() {
+        assert!(Index::parse(b"not gguf").is_err());
+        assert!(Index::parse(&[]).is_err());
+    }
+
+    #[test]
+    fn index_is_send_sync() {
+        // The engine shares owned directories across HTTP worker threads;
+        // views only borrow the index plus the mapping.
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<Index>();
+        fn assert_send<T: Send>() {}
+        assert_send::<Weights<'static>>();
     }
 }
-
