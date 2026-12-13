@@ -1,0 +1,74 @@
+name: Build & Push
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    services:
+      rclone:
+        image: rclone/rclone:1.76.1
+        command: serve webdav :local:/data --addr :8080
+        volumes:
+          - ${{ github.workspace }}/sccache:/data
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - uses: actions/cache/restore@v6.1.0
+        with:
+          path: ${{ github.workspace }}/sccache
+          key: sccache-v0-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
+          restore-keys: |
+            sccache-v0-${{ runner.os }}-${{ runner.arch }}-
+
+      - uses: docker/login-action@v4.6.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: meta
+        uses: docker/metadata-action@v6.2.0
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=raw,value=latest,prefix=vulkan-
+            type=sha,format=short,prefix=vulkan-
+
+      - name: Get Docker Service Network
+        id: svcnet
+        env:
+          RCLONE_ID: ${{ job.services.rclone.id }}
+        run: |
+          net=$(docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}}{{"\n"}}{{end}}' "$RCLONE_ID" | head -n1)
+          echo "network=$net" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@v4.3.0
+        with:
+          driver-opts: |
+            network=${{ steps.svcnet.outputs.network }}
+      - uses: docker/build-push-action@v7.3.0
+        with:
+          push: ${{ github.ref == 'refs/heads/main' }}
+          context: .
+          network: host
+          allow: network.host
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          secrets: |
+            sccache_webdav_endpoint=http://rclone:8080
+          cache-from: type=gha
+          cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,mode=max' || '' }}
+
+      - uses: actions/cache/save@v6.1.0
+        if: ${{ github.ref == 'refs/heads/main' && success() }}
+        with:
+          path: ${{ github.workspace }}/sccache
+          key: sccache-v0-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
