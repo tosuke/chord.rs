@@ -2,16 +2,12 @@
 #
 # tsumugi-server with the ggml Vulkan backend
 #
-ARG DEBIAN_VERSION=trixie
-ARG RUST_VERSION=1.90.0
 ARG CMAKE_BUILD_PARALLEL_LEVEL=""
 ARG CARGO_BUILD_JOBS=""
 ARG SCCACHE_VERSION=0.21.0
 ARG SCCACHE_SHA256=178e37c0b0d48f8f95f72b6ea9e1f2c1327be93822dc98de36d25c851dc65c80
 
-FROM debian:${DEBIAN_VERSION}-slim AS builder-base
-
-ARG RUST_VERSION
+FROM rust:1.90.0-trixie AS builder-base
 
 ENV DEBIAN_FRONTEND=noninteractive \
     CARGO_NET_RETRY=10 \
@@ -32,11 +28,6 @@ RUN apt-get update && \
         glslc \
         spirv-headers \
         glslang-tools
-
-ENV PATH="/root/.cargo/bin:${PATH}"
-RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-        | sh -s -- -y --profile minimal --default-toolchain "${RUST_VERSION}" \
-    && rustc --version && cargo --version
 
 ARG SCCACHE_VERSION
 ARG SCCACHE_SHA256
@@ -129,14 +120,12 @@ RUN --mount=type=bind,source=Cargo.toml,target=/src/Cargo.toml \
     --mount=type=secret,id=sccache_webdav_token,required=false \
     tsumugi-build app "${CMAKE_BUILD_PARALLEL_LEVEL}" "${CARGO_BUILD_JOBS}"
 
-FROM debian:${DEBIAN_VERSION}-slim AS runtime
-
-ARG DEBIAN_VERSION
+FROM debian:trixie-slim AS runtime
 
 ENV DEBIAN_FRONTEND=noninteractive \
     TSUMUGI_GGML_DEVICE=Vulkan0
 
-RUN echo "deb http://deb.debian.org/debian ${DEBIAN_VERSION}-backports main" > /etc/apt/sources.list.d/backports.list && \
+RUN echo "deb http://deb.debian.org/debian trixie-backports main" > /etc/apt/sources.list.d/backports.list && \
     apt-get update && \
     apt-get install -y --no-install-recommends \
         ca-certificates \
@@ -144,7 +133,7 @@ RUN echo "deb http://deb.debian.org/debian ${DEBIAN_VERSION}-backports main" > /
         libvulkan1 \
         libxext6 \
         libegl1 && \
-    apt-get install -y --no-install-recommends -t "${DEBIAN_VERSION}-backports" mesa-vulkan-drivers && \
+    apt-get install -y --no-install-recommends -t "trixie-backports" mesa-vulkan-drivers && \
     rm -rf /var/lib/apt/lists/* && ldconfig
 
 RUN useradd --create-home --uid 10000 tsumugi \
