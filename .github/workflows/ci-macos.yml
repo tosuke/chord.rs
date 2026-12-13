@@ -26,7 +26,12 @@ jobs:
           # llama-cpp-sys-2 does not propagate the OpenMP runtime to Rust on macOS.
           echo "RUSTFLAGS=-C link-arg=$libomp/lib/libomp.dylib -C link-arg=-Wl,-rpath,$libomp/lib" >> "$GITHUB_ENV"
 
-      - name: Build with Metal and run model-free tests
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-bin: "false"
+
+      - name: Run model-free workspace tests on CPU
         env:
           TSUMUGI_GGML_DEVICE: CPU
         run: cargo +stable test --workspace --locked
