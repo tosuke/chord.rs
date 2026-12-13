@@ -21,8 +21,10 @@ jobs:
       - name: Install OpenMP
         run: |
           brew install libomp
-          echo "CMAKE_PREFIX_PATH=$(brew --prefix libomp)" >> "$GITHUB_ENV"
-          echo "LIBRARY_PATH=$(brew --prefix libomp)/lib" >> "$GITHUB_ENV"
+          libomp="$(brew --prefix libomp)"
+          echo "CMAKE_PREFIX_PATH=$libomp" >> "$GITHUB_ENV"
+          # llama-cpp-sys-2 does not propagate the OpenMP runtime to Rust on macOS.
+          echo "RUSTFLAGS=-C link-arg=$libomp/lib/libomp.dylib -C link-arg=-Wl,-rpath,$libomp/lib" >> "$GITHUB_ENV"
 
       - name: Build with Metal and run model-free tests
         env:
