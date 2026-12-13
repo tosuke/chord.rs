@@ -392,11 +392,23 @@ fn group_norm(g: &mut Builder<'_>, x: Node, key: &str, channels: i64, groups: i3
         )
     };
     unsafe {
-        Ok(ggml_add(
-            g.ctx,
-            ggml_mul(g.ctx, ggml_group_norm(g.ctx, x, groups, 1e-5), w),
-            b,
-        ))
+        let [width, height, _, batch] = (*x).ne;
+        // The bundled Metal group_norm kernel dispatches only n_groups
+        // threadgroups and addresses ne[0..3], ignoring the fourth axis.
+        // These contiguous stem activations have whole groups per crop.
+        // Fold crops into channels without mixing their statistics, then
+        // restore the batch axis before the per-channel affine transform.
+        let normalized = if batch > 1
+            && std::env::var("TSUMUGI_GGML_DEVICE").is_ok_and(|name| name.starts_with("MTL"))
+        {
+            let total = groups.checked_mul(i32::try_from(batch)?).ok_or("too many groups")?;
+            let flat = ggml_reshape_3d(g.ctx, x, width, height, channels * batch);
+            let norm = ggml_group_norm(g.ctx, flat, total, 1e-5);
+            ggml_reshape_4d(g.ctx, norm, width, height, channels, batch)
+        } else {
+            ggml_group_norm(g.ctx, x, groups, 1e-5)
+        };
+        Ok(ggml_add(g.ctx, ggml_mul(g.ctx, normalized, w), b))
     }
 }
 
@@ -538,4 +550,37 @@ mod tests {
         assert_eq!(out.len(), raw.len());
         assert_eq!(&out[0..8], &[raw[0], raw[4], raw[1], raw[5], raw[2], raw[6], raw[3], raw[7]]);
     }
+}
+
+#[test]
+fn group_norm_keeps_crops_independent() -> Result<()> {
+    use gguf_rs_lib::{builder::GGUFBuilder, format::MetadataValue};
+
+    let (bytes, _) = GGUFBuilder::new()
+        .add_metadata("general.architecture", MetadataValue::String("test".into()))
+        .add_metadata("bundle.kind", MetadataValue::String("test".into()))
+        .add_f32_tensor("norm.weight", vec![4], vec![1.; 4])?
+        .add_f32_tensor("norm.bias", vec![4], vec![0.; 4])?
+        .build_to_bytes()?;
+    let weights = Weights::parse(&bytes)?;
+    let mut runner = Runner::new(1)?;
+    let mut graph = Builder::new(&runner, &weights);
+    // Two groups of two channels per crop. Each group has its own offset
+    // and alternating direction so missing or mixed crops cannot pass.
+    let input: Vec<f32> = (0..6)
+        .flat_map(|group| {
+            let sign = if group % 2 == 0 { 1. } else { -1. };
+            (0..64).map(move |i| group as f32 * 10. + if i < 32 { sign } else { -sign })
+        })
+        .collect();
+    let x = graph.input(&[8, 4, 4, 3], crate::graph::f32_le_bytes(&input));
+    let output = group_norm(&mut graph, x, "norm", 4, 2)?;
+    graph.prepare(&runner, output)?;
+    runner.compute()?;
+    let values = unsafe { read(output, input.len()) };
+    for (i, value) in values.into_iter().enumerate() {
+        let expected = input[i] - (i / 64) as f32 * 10.;
+        assert!((value - expected).abs() < 1e-4, "element {i}: {value} vs {expected}");
+    }
+    Ok(())
 }
