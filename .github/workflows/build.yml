@@ -18,13 +18,13 @@ jobs:
         image: rclone/rclone:1.76.1
         command: serve webdav :local:/data --addr :8080
         volumes:
-          - ${{ github.workspace }}/sccache:/data
+          - /sccache:/data
     steps:
       - uses: actions/checkout@v7.0.1
 
       - uses: actions/cache/restore@v6.1.0
         with:
-          path: ${{ github.workspace }}/sccache
+          path: /sccache
           key: sccache-v0-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
           restore-keys: |
             sccache-v0-${{ runner.os }}-${{ runner.arch }}-
@@ -70,5 +70,5 @@ jobs:
       - uses: actions/cache/save@v6.1.0
         if: ${{ github.ref == 'refs/heads/main' && success() }}
         with:
-          path: ${{ github.workspace }}/sccache
+          path: /sccache
           key: sccache-v0-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
