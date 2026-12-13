@@ -18,6 +18,7 @@ pub mod chord_song;
 pub mod chord_stack;
 pub mod chords;
 pub mod genres;
+pub mod progress;
 pub mod refined;
 // ggml/graph are build/runner internals shared across modules in this crate.
 // They stay crate-private; the CLI and server only use the typed wrappers.
@@ -26,6 +27,7 @@ mod graph;
 // Dedicated single-thread GGML executor owning the resident runtime.
 // Crate-private: only `api::Engine` uses it; no public API change.
 mod worker;
+mod timings;
 // CPU probability helpers shared by beat/chord/annotation/section decoders.
 // Crate-private by design: no broad public utilities.
 pub(crate) mod numerics;

@@ -5,7 +5,7 @@ pub(crate) mod resident;
 
 // Engine-lane contract path; used by the engine worker lane and by tests.
 pub use self::resident::InferenceRuntime;
-use self::resident::{ResidentGpu, current_gpu};
+use self::resident::{RequestGpu, current_gpu};
 pub use llama_cpp_sys_2::*;
 pub use llama_cpp_sys_2::{
     ggml_backend as Backend, ggml_cgraph as Graph, ggml_context as Context,
@@ -17,15 +17,10 @@ pub struct Runner {
     pub(crate) backend: NonNull<Backend>,
     allocator: NonNull<Allocator>,
     graph: NonNull<Graph>,
-    /// Retained resident owner, if any. A resident runner clones the
-    /// same-thread [`Rc`] active at construction, so its backend and every
-    /// resident leaf outlive any single `run` scope and even the runtime
-    /// itself. Fields above drop/synchronize before this owner is released.
-    resident: Option<Rc<ResidentGpu>>,
-    /// Whether this runner owns `backend` and may free it. Resident runners
-    /// never own it (the [`Rc`] owner frees exactly once); every other
-    /// backend (all CPU runners plus unscoped CLI use) is owned.
-    owns_backend: bool,
+    /// Keeps the shared request backend and resident leaves alive until
+    /// after this runner releases its scratch. `None` means this runner
+    /// owns its backend directly (CPU and unscoped CLI use).
+    request: Option<Rc<RequestGpu>>,
 }
 
 impl Runner {
@@ -35,12 +30,9 @@ impl Runner {
     }
 
     pub fn on_device(threads: i32, device: &str) -> Result<Self, &'static str> {
-        // Scoped per-engine reuse: when a GPU owner is active on this thread
-        // and requests the same device, clone its `Rc` into the new runner.
-        // Fresh context/graph/allocator below keep scratch
-        // request-shape-specific. CPU and unscoped use stay per-request.
+        // Share an execution backend only within the current request.
         if let Some(owner) = Self::scoped_owner(device) {
-            let backend = owner.backend();
+            let backend = owner.backend()?;
             return Self::with_backend(threads, device, backend, Some(owner));
         }
         let backend_name = CString::new(device).map_err(|_| "invalid ggml backend name")?;
@@ -60,7 +52,7 @@ impl Runner {
         unsafe { Self::with_backend_owned(threads, device, backend) }
     }
 
-    fn scoped_owner(device: &str) -> Option<Rc<ResidentGpu>> {
+    fn scoped_owner(device: &str) -> Option<Rc<RequestGpu>> {
         // `CPU` never shares: many CPU heads run in parallel with varying
         // thread counts, each with its own backend.
         if device == "CPU" {
@@ -74,15 +66,14 @@ impl Runner {
     }
 
     /// Build a fresh context/graph/allocator around `backend`.
-    /// `resident.is_some()` implies shared ownership (`owns_backend=false`).
     fn with_backend(
         threads: i32,
         device: &str,
         backend: NonNull<Backend>,
-        resident: Option<Rc<ResidentGpu>>,
+        request: Option<Rc<RequestGpu>>,
     ) -> Result<Self, &'static str> {
         const NODES: usize = 16384;
-        let owns_backend = resident.is_none();
+        let owns_backend = request.is_none();
         // SAFETY: The context owns metadata, the allocator owns graph
         // storage, and all pointers created from this context are used
         // within the runner's lifetime. A resident runner additionally holds
@@ -124,8 +115,7 @@ impl Runner {
                 backend,
                 allocator,
                 graph,
-                resident,
-                owns_backend,
+                request,
             })
         }
     }
@@ -178,17 +168,15 @@ impl Drop for Runner {
     fn drop(&mut self) {
         unsafe {
             // Synchronize while the backend is guaranteed live (owned, or
-            // retained by our `resident` Rc), then release scratch before
+            // retained by our request Rc), then release scratch before
             // the retained owner is dropped with the remaining fields.
             ggml_backend_synchronize(self.backend.as_ptr());
             ggml_gallocr_free(self.allocator.as_ptr());
             ggml_free(self.ctx.as_ptr());
-            if self.owns_backend {
+            if self.request.is_none() {
                 ggml_backend_free(self.backend.as_ptr());
             }
         }
-        // Retain-then-release: explicitly drop the resident owner after
-        // scratch is settled so graph/scratch always drops before it.
-        let _ = self.resident.take();
+        // The request owner drops with the fields, after scratch is freed.
     }
 }

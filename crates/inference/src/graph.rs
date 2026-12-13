@@ -292,7 +292,7 @@ impl<'a> Builder<'a> {
 
     pub fn prepare_outputs(self, runner: &Runner, outputs: &[Node]) -> Result<()> {
         let (flash, fallback) = self.attention_counts.get();
-        if flash + fallback > 0 && std::env::var_os("TSUMUGI_TIMINGS").is_some() {
+        if flash + fallback > 0 && crate::timings::graph_enabled() {
             eprintln!("attention graph: {flash} flash, {fallback} matmul/softmax");
         }
         let scope_tensors = self.uploads.len();

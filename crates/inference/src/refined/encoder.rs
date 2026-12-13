@@ -83,6 +83,7 @@ fn encode_window(
     layers: &[usize],
     threads: i32,
 ) -> Result<Vec<Vec<f32>>> {
+    let _progress = crate::progress::begin(crate::progress::Stage::Window);
     let started = std::time::Instant::now();
     let mut runner = Runner::new(threads)?;
     let mut g = Builder::new(&runner, weights);
@@ -96,13 +97,15 @@ fn encode_window(
         .iter()
         .map(|&node| unsafe { read(node, frames as usize * WIDTH) })
         .collect();
-    if std::env::var_os("TSUMUGI_TIMINGS").is_some() {
+    let elapsed = started.elapsed();
+    crate::timings::sample("window", frames as usize, 1, elapsed);
+    if crate::timings::graph_enabled() {
         eprintln!(
             "encoder graph {:.3}s, load {:.3}s, gpu {:.3}s, read {:.3}s",
             build.as_secs_f64(),
             upload.as_secs_f64(),
             compute.as_secs_f64(),
-            (started.elapsed() - build - upload - compute).as_secs_f64()
+            (elapsed - build - upload - compute).as_secs_f64()
         );
     }
     Ok(result)

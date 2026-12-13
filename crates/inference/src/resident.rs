@@ -3,15 +3,13 @@
 //! The engine worker lane constructs one [`InferenceRuntime`] on the
 //! inference thread and runs every request window inside
 //! [`InferenceRuntime::run`]. While the closure executes, the thread-local
-//! slot holds a same-thread [`Rc`] clone of the single owned
-//! [`ResidentGpu`] (backend + resident context + chunked buffers + map).
-//! [`Runner::new`] clones that [`Rc`] into each resident [`Runner`], so the
-//! backend and every resident leaf outlive any single scope: a graph/runner
-//! returned from `run` stays valid after the runtime is dropped because the
-//! runner itself retains the owner. Each [`Runner`] still owns a fresh GGML
-//! context, graph and allocator, so scratch and request-specific inputs stay
-//! request-shape-specific and always drop/synchronize before the retained
-//! owner is released.
+//! slot holds a same-thread [`Rc`] to a [`RequestGpu`]. Its execution
+//! backend is shared within the request, then freed so native graph caches,
+//! scratch pools and error state cannot carry over to the next request.
+//! The immutable weights in [`ResidentGpu`] are shared across requests.
+//! [`Runner::new`] retains the request owner, so an escaping runner keeps
+//! both its execution backend and its weight buffers alive. Each runner
+//! still owns a fresh GGML context, graph and allocator.
 //!
 //! Weight tensors live in a dedicated long-lived GGML context owned by the
 //! [`ResidentGpu`] and in chunked backend buffers (an aligned bump arena):
@@ -48,13 +46,19 @@ use crate::ggml::{
     ggml_backend_buffer_set_usage, ggml_backend_buft_alloc_buffer,
     ggml_backend_buft_get_alignment, ggml_backend_buft_get_alloc_size,
     ggml_backend_buft_get_max_size, ggml_backend_buffer_free, ggml_backend_free,
-    ggml_backend_get_default_buffer_type, ggml_backend_init_by_name,
-    ggml_backend_synchronize, ggml_backend_tensor_alloc, ggml_backend_tensor_set, ggml_free,
-    ggml_get_mem_size, ggml_init, ggml_init_params, ggml_nbytes, ggml_new_tensor,
-    ggml_tensor_overhead, ggml_type_size, ggml_used_mem, GGML_BACKEND_BUFFER_USAGE_WEIGHTS,
-    GGML_STATUS_SUCCESS, GGML_TYPE_COUNT,
+    ggml_backend_dev_init, ggml_backend_get_default_buffer_type, ggml_backend_get_device,
+    ggml_backend_init_by_name, ggml_backend_synchronize, ggml_backend_tensor_alloc,
+    ggml_backend_tensor_set, ggml_free, ggml_get_mem_size, ggml_init, ggml_init_params,
+    ggml_nbytes, ggml_new_tensor, ggml_tensor_overhead, ggml_type_size, ggml_used_mem,
+    GGML_BACKEND_BUFFER_USAGE_WEIGHTS, GGML_STATUS_SUCCESS, GGML_TYPE_COUNT,
 };
-use std::{cell::RefCell, collections::HashMap, ffi::CString, ptr::NonNull, rc::Rc};
+use std::{
+    cell::{OnceCell, RefCell},
+    collections::HashMap,
+    ffi::CString,
+    ptr::NonNull,
+    rc::Rc,
+};
 
 /// Number of tensor structs the resident context can hold.
 ///
@@ -67,18 +71,52 @@ const CHUNK_SIZE: usize = 64 * 1024 * 1024;
 /// Maximum ggml dims supported (`ggml_new_tensor` asserts 1..=4).
 const MAX_DIMS: usize = 4;
 
-// Scoped per-engine TLS: the currently active resident owner on this thread,
-// if any. Same-thread `Rc` clones only; never sent across threads. Nested
-// `run` scopes shadow correctly because each `run` saves/restores the slot
-// and each resident `Runner` clones the `Rc` active at its construction.
 thread_local! {
-    static CURRENT: RefCell<Option<Rc<ResidentGpu>>> = const { RefCell::new(None) };
+    static CURRENT: RefCell<Option<Rc<RequestGpu>>> = const { RefCell::new(None) };
 }
 
-/// Clone the currently scoped resident owner, if any, without holding the
-/// TLS borrow across backend calls.
-pub(crate) fn current_gpu() -> Option<Rc<ResidentGpu>> {
+/// Clone the active request without holding a TLS borrow across backend calls.
+pub(crate) fn current_gpu() -> Option<Rc<RequestGpu>> {
     CURRENT.with(|cell| cell.borrow().clone())
+}
+
+pub(crate) struct RequestGpu {
+    weights: Rc<ResidentGpu>,
+    execution: OnceCell<Result<NonNull<Backend>, &'static str>>,
+}
+
+impl RequestGpu {
+    pub(crate) fn device(&self) -> &str {
+        self.weights.device()
+    }
+
+    pub(crate) fn backend(&self) -> Result<NonNull<Backend>, &'static str> {
+        *self.execution.get_or_init(|| {
+            // Use exactly the device that owns the resident buffer type. The
+            // allocation backend remains live but never executes a graph.
+            let backend = unsafe {
+                let device = ggml_backend_get_device(self.weights.backend.as_ptr());
+                ggml_backend_dev_init(device, std::ptr::null())
+            };
+            NonNull::new(backend).ok_or("failed to create request ggml backend")
+        })
+    }
+
+    fn uses_backend(&self, backend: NonNull<Backend>) -> bool {
+        self.execution.get() == Some(&Ok(backend))
+    }
+}
+
+impl Drop for RequestGpu {
+    fn drop(&mut self) {
+        if let Some(Ok(backend)) = self.execution.take() {
+            // Drop the execution backend before releasing the resident weights.
+            unsafe {
+                ggml_backend_synchronize(backend.as_ptr());
+                ggml_backend_free(backend.as_ptr());
+            }
+        }
+    }
 }
 
 /// Cache key for one persisted weight tensor.
@@ -135,13 +173,8 @@ struct ResidentInner {
     buffer_bytes: usize,
 }
 
-/// Single owned GPU backend plus immutable resident weights.
-///
-/// Same-thread shared via [`Rc`]: the runtime holds one clone and each
-/// resident [`Runner`](crate::ggml::Runner) holds another, so the backend,
-/// resident context, chunk buffers and cached leaves outlive any single
-/// `run` scope. `Rc` is `!Send + !Sync`, so the owner never crosses threads.
-pub(crate) struct ResidentGpu {
+/// Allocation backend plus immutable weights owned by one inference thread.
+struct ResidentGpu {
     device: String,
     backend: NonNull<Backend>,
     inner: RefCell<ResidentInner>,
@@ -150,10 +183,6 @@ pub(crate) struct ResidentGpu {
 impl ResidentGpu {
     pub(crate) fn device(&self) -> &str {
         &self.device
-    }
-
-    pub(crate) fn backend(&self) -> NonNull<Backend> {
-        self.backend
     }
 
     fn stats(&self) -> ResidentStats {
@@ -460,8 +489,8 @@ pub struct InferenceRuntime {
 impl InferenceRuntime {
     /// Create the thread-owned backend. `CPU` holds no shared backend and
     /// no residency (per-request CPU backends stay unchanged). Any other
-    /// `TSUMUGI_GGML_DEVICE` value creates exactly one backend; failure is
-    /// an error with no silent fallback.
+    /// `TSUMUGI_GGML_DEVICE` value initializes the resident allocation backend
+    /// at startup; failure is an error with no silent fallback.
     pub fn new(threads: i32) -> Result<Self, Box<dyn std::error::Error>> {
         let _ = threads;
         let device =
@@ -518,16 +547,12 @@ impl InferenceRuntime {
         })
     }
 
-    /// Scope this runtime's resident owner on the current thread for `f`.
-    ///
-    /// Saves and restores any outer owner so nesting shadows correctly. A
-    /// [`Runner`](crate::ggml::Runner) created inside `f` clones the active
-    /// owner and therefore stays valid after `f` returns and after this
-    /// runtime is dropped; graph/scratch always drops/synchronizes before
-    /// the last owner clone is released.
+    /// Scope a fresh execution backend (created on first use) around `f`.
+    /// Saves and restores any outer scope even if `f` panics. Runners keep
+    /// the request owner alive if they escape this scope.
     pub fn run<T>(&self, f: impl FnOnce() -> T) -> T {
         struct Guard {
-            prev: Option<Rc<ResidentGpu>>,
+            prev: Option<Rc<RequestGpu>>,
         }
         impl Drop for Guard {
             fn drop(&mut self) {
@@ -537,7 +562,10 @@ impl InferenceRuntime {
         let prev = CURRENT.with(|cell| {
             let mut slot = cell.borrow_mut();
             let prev = slot.take();
-            *slot = self.gpu.clone();
+            *slot = self.gpu.as_ref().map(|weights| Rc::new(RequestGpu {
+                weights: Rc::clone(weights),
+                execution: OnceCell::new(),
+            }));
             prev
         });
         let _guard = Guard { prev };
@@ -579,10 +607,10 @@ pub(crate) fn lookup(
     builder_backend: NonNull<Backend>,
 ) -> Option<NonNull<Tensor>> {
     let gpu = current_gpu()?;
-    if gpu.backend != builder_backend {
+    if !gpu.uses_backend(builder_backend) {
         return None;
     }
-    gpu.find(src_ptr, src_len, full_name, dims, dtype)
+    gpu.weights.find(src_ptr, src_len, full_name, dims, dtype)
 }
 
 /// Resident insert for [`Builder`](crate::graph::Builder) weights.
@@ -601,10 +629,10 @@ pub(crate) fn insert(
     builder_backend: NonNull<Backend>,
 ) -> Option<Result<NonNull<Tensor>, Box<dyn std::error::Error>>> {
     let gpu = current_gpu()?;
-    if gpu.backend != builder_backend {
+    if !gpu.uses_backend(builder_backend) {
         return None;
     }
-    Some(gpu.insert(src_ptr, src_len, full_name, dims, dtype, bytes))
+    Some(gpu.weights.insert(src_ptr, src_len, full_name, dims, dtype, bytes))
 }
 
 /// `TSUMUGI_TIMINGS` helper: per-scope retained/upload evidence.
@@ -612,12 +640,12 @@ pub(crate) fn insert(
 /// Prints cumulative hits/misses/upload bytes plus retained and buffer bytes
 /// when a runtime is scoped; silent otherwise so CLI output is unchanged.
 pub(crate) fn eprintln_stats(scope: &str, scope_uploads: usize, scope_bytes: usize) {
-    if std::env::var_os("TSUMUGI_TIMINGS").is_none() {
+    if !crate::timings::graph_enabled() {
         return;
     }
     match current_gpu() {
         Some(gpu) => {
-            let stats = gpu.stats();
+            let stats = gpu.weights.stats();
             eprintln!(
                 "{scope}: graph uploads {scope_uploads} tensors {scope_bytes} bytes; \
                  resident hits={} misses={} upload_bytes={} retained={} buffers={} tensors={}",
@@ -848,6 +876,33 @@ mod tests {
             assert_eq!(after.misses, mid.misses);
             assert_eq!(after.hits, mid.hits + 1);
         }
+    }
+
+    #[test]
+    fn execution_backend_is_request_scoped() {
+        let runtime = ContractRuntime::new(2).expect("runtime");
+        if !runtime.is_resident() {
+            return;
+        }
+        let finished = runtime.run(|| {
+            let request = super::current_gpu().expect("request scope");
+            let first = crate::ggml::Runner::on_device(2, runtime.device()).expect("runner");
+            let second = crate::ggml::Runner::on_device(2, runtime.device()).expect("runner");
+            assert_eq!(first.backend, second.backend);
+            assert_ne!(first.backend, request.weights.backend);
+            let nested = runtime.run(|| {
+                let runner = crate::ggml::Runner::on_device(2, runtime.device()).expect("runner");
+                assert_ne!(first.backend, runner.backend);
+                let nested = super::current_gpu().expect("nested request scope");
+                assert!(std::rc::Rc::ptr_eq(&request.weights, &nested.weights));
+                std::rc::Rc::downgrade(&nested)
+            });
+            assert!(nested.upgrade().is_none());
+            assert!(std::rc::Rc::ptr_eq(&request, &super::current_gpu().unwrap()));
+            std::rc::Rc::downgrade(&request)
+        });
+        assert!(finished.upgrade().is_none());
+        assert!(super::current_gpu().is_none());
     }
 
     #[test]
