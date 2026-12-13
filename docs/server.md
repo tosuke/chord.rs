@@ -27,10 +27,11 @@ Success is always JSON with the same structure:
 
 ```json
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "duration_seconds": 211.56,
   "provenance": {"refined_bundle": "sheetsage2-refined"},
-  "results": {"genres": {"genres": [{"id": 47, "name": "pop", "score": 0.99}]}},
+  "genre_tags": [{"id": 47, "name": "pop"}],
+  "results": {"genres": {"scores": [0.99]}},
   "errors": {}
 }
 ```
@@ -43,11 +44,18 @@ Partial success keeps HTTP 200 with the same shape: succeeding branches in
   independent: one branch can succeed while another fails. `section_genres`
   is a standalone choice: it never requires the `chords` analysis (beat and
   melody state come from the shared encoder pass, not from chords).
-- `genres` → `{"genres": [{"id", "name", "score"} × 137, best first]}`.
+- `genre_tags` is the shared catalog, once at the top level in bundle
+  (model) order: `[{id, name} × 137]`. Every genre `scores[i]` belongs
+  to `genre_tags[i]`; the index is positional, never the numeric tag id,
+  and neither array is score-sorted. The catalog is present when `genres`
+  or `section_genres` succeeds and omitted otherwise (chords-only
+  success, or no genre branch succeeding). The top genre is the argmax
+  score index into `genre_tags`.
+- `genres` → `{"scores": [× 137 in `genre_tags` order]}`.
 - `chords` → `{"duration", "beats", "downbeats", "keys", "chords"}`.
 - `section_genres` →
   `{"duration", "beats", "downbeats", "sections": [{start, end, label, bars,
-  "genres": [× 137, best first]}]}`. Boundaries/labels are literal decoder
+  "scores": [× 137 in `genre_tags` order]}]}`. Boundaries/labels are literal decoder
   output (repeated adjacent labels are kept, never merged).
 - Partial success (≥ 1 result) is HTTP 200. If every requested analysis
   fails, the same structure is returned with HTTP 500.
@@ -88,9 +96,9 @@ Errors outside analysis use `{"error": {"code", "message"}}`:
     validation through inference. Acquired with `try_acquire` after the
     `Content-Length` fast path but before the body is consumed; saturated
     means fast 503 `busy` without reading the body. Held across the upload
-    read and both waits; while waiting for CPU/GPU permits, dropping the
+    read and both waits; while waiting for prep or inference slots, dropping the
     future releases admission because no blocking work has started.
-  - CPU prep (1 permit): at most one decode + `Engine::prepare` job runs
+  - CPU prep (1 permit): at most one decode + `Preparer::prepare` job runs
     at a time, off the async runtime in `spawn_blocking`. `prepare` resamples
     mono 24 kHz (and stereo 25.6 kHz only when Chords is requested) using
     engine metadata for branch selection; it performs no GGML and stores no
@@ -98,18 +106,69 @@ Errors outside analysis use `{"error": {"code", "message"}}`:
     returns with the opaque `PreparedAnalysis` (dropped on failure/cancellation
     there), so admission stays bounded during non-cancellable work. Compressed
     bytes and the raw `Audio` are dropped at the closure boundary; only the
-    prepared value is held while waiting for the GPU permit.
-  - GPU inference (1 permit): at most one `Engine::analyze_prepared` job runs
-    at a time. The permit is awaited asynchronously after preparation, so a
-    cancelled waiter never starts GPU work; the single `spawn_blocking`
-    inference job then holds both admission and GPU permits even if the client
-    disconnects mid-inference.
-  - Default 2 keeps one upload/CPU-prep able to overlap one GPU inference;
-    `--max-in-flight 1` is strict serial single-flight (no overlap, smaller
-    transient peak). Relative throughput is not claimed here; the parent
-    benchmarks the final builds. The live `busy` tests cover both: the
-    default bound by filling all permits, and a `max-in-flight = 1` harness
-    for the serial case.
+    prepared value is held while waiting for an inference slot.
+  - Inference allows two songs on GPU and one on CPU. Waiting for a slot
+    is cancellable. Once started, the blocking job holds its admission and
+    inference permits through final decoding even if the client disconnects.
+    The default admission limit is two. Use `--max-in-flight 1` to serialize
+    songs and reduce peak host memory.
+
+### CPU and GPU scheduling
+
+The resident worker executes one GPU job at a time. For `chords`, CPU
+HCQT production overlaps the encoder and queues up to two batches.
+CPU heads start as soon as encoder states are available. The worker
+computes the first CNN stem batch, then a second only if it is already
+queued and the CPU heads are still running. Prepared stem outputs live
+in host memory. Smaller `TSUMUGI_CHORD_BATCH_SIZE` values reduce the size
+of each batch and can reduce peak VRAM at the cost of more graph runs.
+
+When the heads are ready, the worker continues immediately. Otherwise
+it releases the execution backend and can run another song while the
+caller waits for annotations. The caller submits the remaining GPU work
+once annotations are ready. Final chord decoding runs on CPU alongside
+section scoring or another song. Two active songs can hold two sets of
+host encoder states and HCQT buffers, but only one GPU job owns scratch
+space at a time. A song waiting to resume may see higher latency.
+
+All GPU graphs stay on the resident inference thread. If a stage fails
+early, the consumer closes the feature queue before joining the producer
+so a full queue cannot block shutdown. A chord-specific failure still
+allows independent genre and section results. CPU-only requests start
+HCQT after key estimation. Requests without `chords` skip HCQT entirely.
+
+### GPU watchdog
+
+With a non-CPU `TSUMUGI_GGML_DEVICE`, the HTTP process launches a resident
+copy of the same executable. The child loads the models and owns the GPU.
+The parent keeps the HTTP connections and prepared PCM until each report
+arrives. For chords this costs about 17 MiB of additional host RAM per
+minute of audio per active request. CPU-only inference stays in process.
+
+| Option | Default | Applies to one |
+| --- | ---: | --- |
+| `--gpu-window-timeout-secs` | 15 | encoder window |
+| `--gpu-stem-timeout-secs` | 4 | CNN stem batch |
+| `--gpu-stack-timeout-secs` | 6 | chord stack batch |
+
+These timers work with diagnostics disabled. They include graph setup and
+first use. Allow headroom for cold starts and the largest batch on the target
+device. Uploads, waiting for the worker, CPU heads and total song duration
+are outside the timers.
+
+On timeout the parent kills and waits for the child before starting a new
+one. An unexpected child exit follows the same recovery path. Each unfinished
+analysis, including a second song sharing that process, can replay once
+from the start. Completed reports and ordinary per-analysis errors are final.
+A second interruption or failed restart returns HTTP 500 with code
+`internal`. If no jobs remain, the next inference starts the replacement.
+Startup allows 120 seconds for model loading. The health endpoint checks
+the HTTP parent and stays available during recovery. A driver hang that
+prevents process exit may still require host intervention.
+
+Look for `gpu-worker:` lines on stderr for generation, PID, stalled stage
+and retry decisions. Inference timing request numbers restart with each
+child. No change to the container entrypoint is required.
 
 ## Running
 
@@ -140,16 +199,16 @@ TSUMUGI_GGML_DEVICE=Vulkan0 cargo run --release -p tsumugi-server --features vul
 `--bind` defaults to `127.0.0.1:3000`; `--threads` defaults to available
 parallelism.
 
+Set `TSUMUGI_CHORD_BATCH_SIZE=2` to process up to two windows per Chords batch within each song. The value must be a positive integer. Defaults are 1 for CUDA or im2col and 3 otherwise. Validate outputs against batch 1 before increasing the batch size. Larger batches increase memory use, especially with im2col. Request concurrency remains unchanged.
+
 ## GPU weight residency
 
 One dedicated inference thread per `Engine` owns a single resident
-`InferenceRuntime` for the configured `TSUMUGI_GGML_DEVICE`. The backend is
-created once at startup and the device is validated there: an unavailable
-backend fails load, never the first request. Every `analyze_prepared`
-request runs on that thread inside the runtime scope, so the cache survives
-whichever Tokio blocking thread submitted it. The HTTP design is unchanged:
-the single GPU permit still bounds in-flight inference, the rendezvous to
-the worker holds no queue, and `prepare` stays GGML-free.
+`InferenceRuntime` for the configured `TSUMUGI_GGML_DEVICE`. A backend
+created at startup validates the device and owns the resident weight buffers.
+Each worker job creates an execution backend on first use and releases it
+before the next job. Weight buffers survive across jobs and requests.
+Only host data crosses the zero-capacity worker channel.
 
 - Lazy first load, no repeat transfers: static weights are uploaded on
   first use per weight (a cache miss uploads that weight exactly once,
@@ -160,14 +219,6 @@ the worker holds no queue, and `prepare` stays GGML-free.
   Per-request CPU backends are created as before (several CPU heads run in
   parallel with varying thread counts), and unscoped CLI use keeps the
   previous per-request upload path on every backend.
-- `TSUMUGI_TIMINGS` evidence: each graph scope logs
-  `graph uploads <tensors> <bytes>; resident hits=.. misses=..
-  upload_bytes=.. retained=.. buffers=.. tensors=..`, and each request logs
-  its own delta line:
-  `inference: device=.. hits=+.. misses=+.. upload_bytes=+.. retained=..
-  buffers=.. tensors=..`.
-  A warm request therefore asserts request-by-request: zero new misses and
-  zero new upload bytes alongside steady retained totals.
 - VRAM-full is a clear error, never a fallback: resident allocation
   failures (exhausted context, oversized weights, bind errors) surface as
   per-analysis errors (HTTP 500 shape when all branches fail) with no
@@ -180,6 +231,67 @@ curl -s http://127.0.0.1:3000/v1/analyze \
   -F analysis=genres -F analysis=chords -F analysis=section_genres \
   -F audio=@song.m4a | python3 -m json.tool
 ```
+
+### Finding slow songs
+
+Set `TSUMUGI_TIMINGS` before starting the process. Leave it unset or set it
+to `0` or `off` to disable application timing logs.
+
+| Value | Server stderr |
+| --- | --- |
+| `1` | One `inference:` summary per request that reaches the engine |
+| `detail` | Summary plus `stage:` lines for individual windows, batches and stages |
+| `graph` | Detail plus graph uploads, attention selection and encoder graph timings |
+
+The summary includes the process-local `request` number, `audio_s`, branch
+counts (`results`, `errors`) and `elapsed_ms` from submission through final
+decode. Upload, audio decoding and resampling are excluded. The logger
+does not include the filename or audio. Filter for `inference:` to exclude
+any diagnostics emitted by the GPU driver or GGML.
+
+- Compare `audio_s`, `window_count` and `stack_count` to see if a long song
+  needed more work. Each encoder window covers up to 300 seconds. Each
+  chord crop contributes up to 20 seconds. The final batch can be smaller.
+- `window_ms`, `stem_ms` and `stack_ms` sum successful encoder windows,
+  convolutional stem batches and conditioned chord batches respectively.
+  CPU chords use `fused_ms`. Each includes graph setup, execution and
+  readback. For each operation, `*_max_ms` gives the slowest invocation,
+  `*_max_index` its one-based index, and `*_max_frames` and `*_max_batch`
+  its shape. Encoder frames are output frames. Chord frames are HCQT frames.
+- `queue_ms` sums waits for the resident worker. `crop_wait_ms` measures
+  blocking receives of HCQT batches. `heads_ms` and `decode_ms` measure CPU
+  work. `wait_heads_ms` and `wait_decode_ms` measure only the residual waits
+  after parallel work. Absent stages have no fields.
+- Stages overlap or contain other stages. Do not sum all durations.
+  In `detail`, group lines by `request` and use `end_ms` relative to the
+  request start to reconstruct the timeline. `front` can finish the song
+  immediately. `back` appears only if the worker yielded during CPU work.
+- Residency counters sum job deltas for this song alone. A warm request
+  should have zero new misses and upload bytes. To compare batch sizes,
+  use the same playlist and two clients. Compare audio seconds processed
+  per wall second, latency and peak VRAM after warmup.
+
+### Checking Vulkan latency across repeated requests
+
+Run the Vulkan server with `TSUMUGI_TIMINGS=1` and `--max-in-flight 1`.
+Keep the same server process running and send the same audio and analysis
+selection sequentially, for example:
+
+```sh
+for i in $(seq 1 20); do
+  curl -fsS -o /dev/null -w "$i %{time_total}s\n" \
+    http://127.0.0.1:3000/v1/analyze \
+    -F analysis=genres -F analysis=chords -F analysis=section_genres \
+    -F audio=@song.wav || break
+done
+```
+
+Compare `time_total` (end to end) with the server's `inference: device=Vulkan0
+elapsed_ms=...` lines. Separate the first request, which can include weight
+uploads and shader compilation. On subsequent identical requests, check for
+`misses=+0`, `upload_bytes=+0`, and unchanged `retained`, `buffers` and
+`tensors`. These counters track only the weight cache, not Vulkan scratch or
+driver allocations. If only `time_total` rises, look outside inference first.
 
 ## Refined bundle conversion (unified)
 
@@ -231,10 +343,12 @@ TSUMUGI_GGML_DEVICE=MTL0 \
 ```
 
 `live_unified_results_are_meaningful` asserts decoded content, not backend
-identity: all three analyses together return 200 with full 137-score genre
-lists (whole-song and per section, best first), non-empty chord/key
-intervals, and ordered labeled section intervals — then each analysis alone
-still returns 200 (branch independence).
+identity: all three analyses together return 200 with the shared 137-tag
+catalog plus compact whole-song and per-section `scores` in catalog order
+(never score-sorted; the top genre is the argmax index into `genre_tags`),
+non-empty chord/key intervals, and ordered labeled section intervals — then
+each analysis alone still returns 200 (branch independence, with the catalog present for either
+genre branch alone and omitted for chords alone).
 `live_analyze_validation_busy_and_caps` covers
 validation, busy-permit (fills every admission permit of the default bound),
 and size-cap behavior. `live_serial_busy_is_503` covers the same 503 path

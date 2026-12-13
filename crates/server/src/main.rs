@@ -7,11 +7,13 @@
 //!   preserves channels + sample rate as interleaved `f32`;
 //! - bounded in-flight pipeline: an admission semaphore (`--max-in-flight`)
 //!   reserved *before* the body is consumed, a single CPU-prep permit for
-//!   decode + resample, and a single GPU inference permit. Queued uploads
+//!   decode + resample, and engine-selected inference permits. Queued uploads
 //!   fail fast with 503 instead of buffering while inference is busy; both
 //!   blocking jobs run on `spawn_blocking` and never on the async executor.
 
 mod decode;
+mod subprocess;
+use tsumugi_ggml::api::{Engine, Preparer};
 
 use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 
@@ -44,10 +46,23 @@ fn default_threads() -> i32 {
 }
 
 /// Stateless audio-analysis HTTP server (bounded in-flight pipeline:
-/// admission plus one CPU-prep and one GPU inference permit).
+/// admission plus one CPU-prep and engine-selected inference permits).
 #[derive(Debug, Parser)]
 #[command(name = "tsumugi-server", version)]
 struct Args {
+    #[arg(long, hide = true)]
+    inference_worker: bool,
+
+    /// Watchdog deadline per GPU encoder window.
+    #[arg(long, default_value_t = 15, value_parser = clap::value_parser!(u64).range(1..))]
+    gpu_window_timeout_secs: u64,
+    /// Watchdog deadline per GPU chord stem batch.
+    #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u64).range(1..))]
+    gpu_stem_timeout_secs: u64,
+    /// Watchdog deadline per GPU chord stack batch.
+    #[arg(long, default_value_t = 6, value_parser = clap::value_parser!(u64).range(1..))]
+    gpu_stack_timeout_secs: u64,
+
     /// Bind address. Loopback by default; set explicitly to expose.
     #[arg(long, default_value = "127.0.0.1:3000")]
     bind: String,
@@ -87,8 +102,8 @@ struct Args {
     /// Maximum concurrent in-flight `POST /v1/analyze` requests, from
     /// admission (before the body is read) through inference. Additional
     /// requests fail fast with 503 `busy` without consuming the body.
-    /// Default 2 keeps one upload/CPU-prep able to overlap one GPU
-    /// inference; use 1 for strict serial single-flight.
+    /// Default 2 allows at most two requests through the pipeline; use 1
+    /// for strict serial single-flight.
     #[arg(long, default_value_t = 2)]
     max_in_flight: usize,
 }
@@ -97,9 +112,14 @@ struct Args {
 // State + errors
 // ---------------------------------------------------------------------------
 
+enum Backend {
+    Local(Engine),
+    Gpu(subprocess::Supervisor),
+}
+
 #[derive(Clone)]
 struct AppState {
-    engine: Arc<tsumugi_ggml::api::Engine>,
+    engine: Arc<Backend>,
     /// Admission semaphore: bounds whole in-flight requests (upload read +
     /// CPU-prep wait/work + GPU wait/work). Acquired with `try_acquire`
     /// before the body is touched; saturated means stable 503.
@@ -108,9 +128,9 @@ struct AppState {
     /// time, limiting competition and transient RAM (compressed bytes +
     /// decoded PCM + resampled buffers coexist only here).
     cpu: Arc<Semaphore>,
-    /// Single GPU inference permit: at most one GGML job runs at a time.
-    /// Acquired asynchronously after preparation; a waiter cancelled before
-    /// acquisition never starts GPU work.
+    /// Engine-selected inference slots: one on CPU and two on GPU. Acquired
+    /// asynchronously after preparation; a waiter cancelled before
+    /// acquisition never starts inference work.
     gpu: Arc<Semaphore>,
     max_upload_bytes: usize,
     max_duration_secs: u64,
@@ -429,7 +449,7 @@ fn try_admission(
 /// dropped inside on failure; if the outer future is cancelled while the
 /// blocking job runs, the thread still owns both permits until it finishes,
 /// so admission stays bounded during non-cancellable work. `work` is CPU-only:
-/// decode plus `Engine::prepare` (resampling mono 24 kHz, and stereo 25.6 kHz
+/// decode plus `Preparer::prepare` (resampling mono 24 kHz, and stereo 25.6 kHz
 /// only for Chords, using engine metadata for branch selection; no GGML and
 /// no log-mel/HCQT).
 async fn cpu_prepare<T>(
@@ -468,8 +488,8 @@ where
     })?
 }
 
-/// GPU inference on a blocking thread: acquires the single GPU permit
-/// asynchronously first (cancellable; a future cancelled here never starts
+/// Inference on a blocking thread: acquires an engine-selected inference
+/// slot asynchronously first (cancellable; a future cancelled here never starts
 /// GPU work and drops admission plus the prepared value), then runs `work`
 /// in `spawn_blocking` with both permits held inside. Cancellation
 /// mid-inference does not release early: the thread owns both permits until
@@ -561,7 +581,7 @@ async fn analyze(
     let requested = parse_analyses(&upload.analyses)?;
     let filename = sanitize_filename(upload.filename.as_deref());
 
-    // Stage 1 (CPU-only, one at a time): decode plus `Engine::prepare`
+    // Stage 1 (CPU-only, one at a time): decode plus `Preparer::prepare`
     // off the async runtime. `prepare` resamples mono 24 kHz (and stereo
     // 25.6 kHz only when Chords is requested) using engine metadata for
     // branch selection; it performs no GGML and stores no log-mel/HCQT.
@@ -573,7 +593,7 @@ async fn analyze(
     let max_duration_secs = state.max_duration_secs;
     let bytes = upload.bytes;
     let cpu = state.cpu.clone();
-    let engine_cpu = state.engine.clone();
+    let preparer = Preparer;
     let (admission, prepared) = cpu_prepare(admission, cpu, move || {
         let decoded = decode::decode_bytes(bytes, filename.as_deref(), max_duration_secs)
             .map_err(decode_error_response)?;
@@ -590,31 +610,41 @@ async fn analyze(
                 format!("invalid decoded audio: {err}"),
             )
         })?;
-        let prepared = engine_cpu.prepare(&audio, &requested);
+        let prepared = preparer.prepare(&audio, &requested);
         drop(audio);
         Ok::<_, (StatusCode, Json<Value>)>(prepared)
     })
     .await?;
 
-    // Stage 2 (single GPU inference): async-wait for the GPU permit first so
-    // a cancelled waiter never starts GPU work and drops the prepared input;
+    // Stage 2: async-wait for an inference slot first so a cancelled waiter
+    // never starts inference and drops the prepared input;
     // then run the single blocking inference job holding both permits even
     // if the client disconnects mid-inference. GGML never touches the async
     // executor.
     let engine = state.engine.clone();
     let gpu = state.gpu.clone();
-    let (status, report) = gpu_infer(admission, gpu, move || {
-        // Per-analysis failures are reported inside `Report::errors`. Partial
-        // success (at least one result) stays 200 with the same structure;
-        // if every requested analysis failed, the same structure goes out
-        // with a 5xx instead of pretending success.
-        let report: tsumugi_ggml::api::Report = engine.analyze_prepared(prepared);
-        let status = report_status(report.results.is_empty());
-        Ok::<_, (StatusCode, Json<Value>)>((status, Json(report)))
+    gpu_infer(admission, gpu, move || match &*engine {
+        Backend::Local(engine) => {
+            let report = engine.analyze_prepared(prepared);
+            Ok((report_status(report.results.is_empty()), Json(report)).into_response())
+        }
+        Backend::Gpu(worker) => {
+            let (empty, json) = worker.analyze(prepared).ok_or_else(|| {
+                error_json(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal",
+                    "GPU inference failed",
+                )
+            })?;
+            Ok((
+                report_status(empty),
+                [(header::CONTENT_TYPE, "application/json")],
+                json,
+            )
+                .into_response())
+        }
     })
-    .await?;
-
-    Ok((status, report))
+    .await
 }
 
 // `oneshot_request` helper for handler tests (tower is a web crate).
@@ -688,8 +718,7 @@ async fn stable_payload_too_large(req: Request, next: Next) -> Response {
     Response::from_parts(parts, Body::from(payload))
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
     if args.threads <= 0 {
         return Err("threads must be positive".into());
@@ -703,18 +732,52 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         genres: args.genres,
         chords: args.chords,
     };
-    let engine = tsumugi_ggml::api::Engine::load(paths, args.threads)?;
+    if args.inference_worker {
+        subprocess::run(Engine::load(paths, args.threads)?);
+    }
+    let (engine, inference_slots) =
+        if std::env::var("TSUMUGI_GGML_DEVICE").is_ok_and(|d| d != "CPU") {
+            let mut command = std::process::Command::new(std::env::current_exe()?);
+            command
+                .arg("--inference-worker")
+                .arg("--refined")
+                .arg(paths.refined)
+                .arg("--genres")
+                .arg(paths.genres)
+                .arg("--chords")
+                .arg(paths.chords)
+                .arg("--threads")
+                .arg(args.threads.to_string());
+            let worker = subprocess::Supervisor::start(
+                command,
+                subprocess::Limits {
+                    window: Duration::from_secs(args.gpu_window_timeout_secs),
+                    stem: Duration::from_secs(args.gpu_stem_timeout_secs),
+                    stack: Duration::from_secs(args.gpu_stack_timeout_secs),
+                },
+            )?;
+            let slots = worker.slots;
+            (Backend::Gpu(worker), slots)
+        } else {
+            let engine = Engine::load(paths, args.threads)?;
+            let slots = engine.inference_slots();
+            (Backend::Local(engine), slots)
+        };
     let state = AppState {
         engine: Arc::new(engine),
         admission: Arc::new(Semaphore::new(args.max_in_flight)),
         cpu: Arc::new(Semaphore::new(1)),
-        gpu: Arc::new(Semaphore::new(1)),
+        gpu: Arc::new(Semaphore::new(inference_slots)),
         max_upload_bytes: args.max_upload_bytes,
         max_duration_secs: args.max_duration_secs,
         upload_timeout: Duration::from_secs(args.upload_timeout_secs.max(1)),
     };
 
     let addr: SocketAddr = args.bind.parse()?;
+    tokio::runtime::Runtime::new()?.block_on(serve(addr, state))
+}
+
+async fn serve(addr: SocketAddr, state: AppState) -> Result<(), Box<dyn std::error::Error>> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
     eprintln!("tsumugi-server listening on {addr}");
     axum::serve(listener, build_router(state)).await?;
@@ -1141,6 +1204,69 @@ mod tests {
         assert_eq!(max_active.load(Ordering::SeqCst), 1);
     }
 
+    /// GPU admission can use two resident slots while keeping both request
+    /// admission permits held for the full blocking jobs.
+    #[tokio::test]
+    async fn two_inference_slots_hold_admission_until_work_finishes() {
+        use tokio::sync::{Semaphore, oneshot};
+
+        async fn request(
+            admission: OwnedSemaphorePermit,
+            cpu: Arc<Semaphore>,
+            inference: Arc<Semaphore>,
+            entered: Arc<Semaphore>,
+            release: oneshot::Receiver<()>,
+        ) {
+            let (admission, _) =
+                cpu_prepare(admission, cpu, || Ok::<u8, (StatusCode, Json<Value>)>(1))
+                    .await
+                    .unwrap();
+            gpu_infer(admission, inference, move || {
+                entered.add_permits(1);
+                let _ = release.blocking_recv();
+                Ok::<u8, (StatusCode, Json<Value>)>(1)
+            })
+            .await
+            .unwrap();
+        }
+
+        let admission = Arc::new(Semaphore::new(2));
+        let cpu = Arc::new(Semaphore::new(1));
+        let inference = Arc::new(Semaphore::new(2));
+        let entered = Arc::new(Semaphore::new(0));
+        let mut releases = Vec::new();
+        let mut jobs = Vec::new();
+        for _ in 0..2 {
+            let (release, release_rx) = oneshot::channel();
+            releases.push(release);
+            jobs.push(tokio::spawn(request(
+                admission.clone().try_acquire_owned().unwrap(),
+                cpu.clone(),
+                inference.clone(),
+                entered.clone(),
+                release_rx,
+            )));
+        }
+
+        tokio::time::timeout(Duration::from_secs(5), entered.acquire_many(2))
+            .await
+            .expect("both inference slots start without waiting for a release")
+            .expect("entered semaphore remains open")
+            .forget();
+        assert_eq!(admission.available_permits(), 0);
+        let (status, body) = try_admission(&admission).unwrap_err();
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["error"]["code"], "busy");
+
+        for release in releases {
+            let _ = release.send(());
+        }
+        for job in jobs {
+            job.await.unwrap();
+        }
+        assert_eq!(admission.available_permits(), 2);
+    }
+
     /// A future dropped while async-waiting for the GPU permit never starts
     /// GPU work and releases admission. Deterministic: the waiter future is
     /// polled exactly once to `Pending` while the GPU permit is deliberately
@@ -1406,13 +1532,14 @@ mod tests {
             max_in_flight: usize,
         ) -> Self {
             let engine = tsumugi_ggml::api::Engine::load(paths, 2).unwrap();
+            let inference_slots = engine.inference_slots();
             let audio_path = std::env::var("TSUMUGI_TEST_AUDIO").unwrap();
             Self {
                 state: AppState {
-                    engine: Arc::new(engine),
+                    engine: Arc::new(Backend::Local(engine)),
                     admission: Arc::new(Semaphore::new(max_in_flight)),
                     cpu: Arc::new(Semaphore::new(1)),
-                    gpu: Arc::new(Semaphore::new(1)),
+                    gpu: Arc::new(Semaphore::new(inference_slots)),
                     max_upload_bytes,
                     max_duration_secs: 900,
                     upload_timeout: Duration::from_secs(120),
@@ -1603,34 +1730,75 @@ mod tests {
         assert!(response_content_type.starts_with("application/json"),);
     }
 
-    /// Whole-song genres payload: exactly 137 scored entries, best first,
-    /// every score finite, every entry carrying an id and a name. Shared by
-    /// the whole-song assertion and the per-section intervals, which reuse
-    /// the same shape.
-    fn assert_genres_value(value: &Value) {
-        let list = value
-            .get("genres")
+    /// Shared genre catalog: exactly 137 `{id, name}` entries in bundle
+    /// (model) order, present once at the top level whenever a genre
+    /// branch succeeded. `scores[i]` belongs to `genre_tags[i]`; the index
+    /// is positional, never the numeric tag id, and neither array is
+    /// score-sorted.
+    fn assert_genre_tags(body: &Value) -> usize {
+        let tags = body
+            .get("genre_tags")
             .and_then(Value::as_array)
-            .expect("genres payload has a `genres` array");
-        assert_eq!(list.len(), 137, "genres carry all 137 scores");
-        let mut prev = f64::INFINITY;
-        for entry in list {
-            let score = entry
-                .get("score")
-                .and_then(Value::as_f64)
-                .expect("every genre entry has a numeric score");
-            assert!(score.is_finite(), "genre scores are finite");
+            .expect("genre responses carry a top-level `genre_tags` catalog");
+        assert_eq!(tags.len(), 137, "catalog carries all 137 genre tags");
+        for tag in tags {
             assert!(
-                score <= prev,
-                "genres are sorted best first ({score} after {prev})"
+                tag.get("id").and_then(Value::as_u64).is_some(),
+                "every genre tag has a numeric id"
             );
-            prev = score;
-            assert!(entry.get("id").is_some(), "every genre entry has an id");
             assert!(
-                entry.get("name").and_then(Value::as_str).is_some(),
-                "every genre entry has a name"
+                tag.get("name").and_then(Value::as_str).is_some(),
+                "every genre tag has a name"
+            );
+            assert!(
+                tag.get("score").is_none(),
+                "catalog tags carry no scores (scores live in `scores` arrays)"
             );
         }
+        tags.len()
+    }
+
+    /// Compact genre scores: a numeric `scores` array in catalog order.
+    /// Length must match the shared catalog; every score is finite. The
+    /// array is intentionally not best-first: the top genre is the argmax
+    /// index into `genre_tags`.
+    fn assert_genre_scores(value: &Value, tag_count: usize) {
+        let scores = value
+            .get("scores")
+            .and_then(Value::as_array)
+            .expect("genre payload has a `scores` array");
+        assert_eq!(scores.len(), tag_count, "scores line up with the catalog");
+        for score in scores {
+            let score = score.as_f64().expect("every genre score is numeric");
+            assert!(score.is_finite(), "genre scores are finite");
+        }
+    }
+
+    /// Whole-song genre branch: shared catalog plus one `scores` array in
+    /// the same order.
+    fn assert_genres_branch(body: &Value) {
+        let tag_count = assert_genre_tags(body);
+        assert_genre_scores(&body["results"]["genres"], tag_count);
+    }
+
+    /// Top genre name: argmax over the compact `scores`, then index into
+    /// the shared catalog (positional, not by numeric id).
+    fn top_genre_name(body: &Value) -> String {
+        let tags = body["genre_tags"]
+            .as_array()
+            .expect("top genre needs the catalog");
+        let scores = body["results"]["genres"]["scores"]
+            .as_array()
+            .expect("top genre needs whole-song scores");
+        let (index, _) = scores
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a.as_f64().unwrap().total_cmp(&b.as_f64().unwrap()))
+            .expect("scores are non-empty");
+        tags[index]["name"]
+            .as_str()
+            .expect("catalog tag has a name")
+            .to_string()
     }
 
     /// Chords payload: duration plus non-empty beats/downbeats/keys/chords
@@ -1680,10 +1848,12 @@ mod tests {
 
     /// Section-genres payload: at least one interval with literal
     /// boundaries/labels/bars, each interval carrying all 137 genre scores
-    /// in the whole-song shape. Optional fixture pins (documented on the
-    /// meaningful test) check the section count and label sequence without
-    /// hardcoding any private filename in the suite itself.
-    fn assert_section_genres_value(value: &Value) {
+    /// as a compact `scores` array in catalog order. Optional fixture pins
+    /// (documented on the meaningful test) check the section count and
+    /// label sequence without hardcoding any private filename in the suite
+    /// itself.
+    fn assert_section_genres_value(body: &Value) {
+        let value = &body["results"]["section_genres"];
         for key in ["duration", "beats", "downbeats", "sections"] {
             assert!(value.get(key).is_some(), "section_genres has `{key}`");
         }
@@ -1691,6 +1861,7 @@ mod tests {
             .as_array()
             .expect("section_genres has a `sections` array");
         assert!(!sections.is_empty(), "a real song decodes to sections");
+        let tag_count = assert_genre_tags(body);
         let mut prev_end = 0.0;
         for section in sections {
             let start = section
@@ -1721,7 +1892,7 @@ mod tests {
                     .is_some_and(|bars| bars >= 1),
                 "every section spans at least one bar"
             );
-            assert_genres_value(section);
+            assert_genre_scores(section, tag_count);
         }
         if let Ok(expected) = std::env::var("TSUMUGI_TEST_EXPECT_SECTIONS") {
             let expected: usize = expected
@@ -1748,7 +1919,8 @@ mod tests {
 
     /// End-to-end musical content on the unified refined bundle: all three
     /// analyses together return HTTP 200 with all three results, each
-    /// payload structurally meaningful (full 137-score genre lists,
+    /// payload structurally meaningful (one shared 137-tag catalog with
+    /// compact whole-song and per-section `scores` in catalog order,
     /// non-empty chord/key/section intervals with literal labels), and
     /// each analysis requested alone still returns 200 (branch
     /// independence: `section_genres` needs no `chords` analysis).
@@ -1799,7 +1971,7 @@ mod tests {
             )
             .await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body["schema_version"], 1);
+        assert_eq!(body["schema_version"], 2);
         assert!(
             body["errors"]
                 .as_object()
@@ -1821,19 +1993,20 @@ mod tests {
         }
         assert_eq!(body["provenance"]["refined_bundle"], "sheetsage2-refined");
 
-        assert_genres_value(&body["results"]["genres"]);
+        assert_genres_branch(&body);
         if let Ok(expected) = std::env::var("TSUMUGI_TEST_EXPECT_TOP_GENRE") {
             assert_eq!(
-                body["results"]["genres"]["genres"][0]["name"].as_str(),
-                Some(expected.as_str()),
+                top_genre_name(&body).as_str(),
+                expected.as_str(),
                 "top genre matches the fixture pin"
             );
         }
         assert_chords_value(&body["results"]["chords"]);
-        assert_section_genres_value(&body["results"]["section_genres"]);
+        assert_section_genres_value(&body);
 
         // Branch independence: each analysis alone is still HTTP 200 with
-        // an empty errors map.
+        // an empty errors map. Genre branches carry the shared catalog;
+        // chords alone omits it.
         for analysis in ["genres", "chords", "section_genres"] {
             let (status, body, _) = h
                 .post_raw(
@@ -1854,6 +2027,17 @@ mod tests {
                     .is_some_and(|errors| errors.is_empty()),
                 "{analysis} has no errors alone: {body}"
             );
+            match analysis {
+                "genres" => assert_genres_branch(&body),
+                "section_genres" => assert_section_genres_value(&body),
+                _ => {
+                    assert_chords_value(&body["results"]["chords"]);
+                    assert!(
+                        body.get("genre_tags").is_none(),
+                        "chords alone omits the genre catalog: {body}"
+                    );
+                }
+            }
         }
     }
 }
