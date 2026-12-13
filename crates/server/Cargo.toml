@@ -2,36 +2,8 @@
 name = "tsumugi-server"
 version = "0.1.0"
 edition = "2024"
-license = "MIT"
 description = "Stateless HTTP server for tsumugi-ggml audio analysis (pure-Rust decoding, single-flight GGML inference)"
-
-[[bin]]
-name = "tsumugi-server"
-path = "src/main.rs"
-
-[dependencies]
-# Core inference + audio types. Path is relative from crates/server to crates/inference.
-tsumugi-ggml = { path = "../inference", version = "0.1.0" }
-axum = { version = "0.8", features = ["multipart", "json"] }
-tokio = { version = "1", features = ["full"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-# Pure-Rust compressed audio decoding. Minimal features on purpose:
-# FLAC + AAC + fragmented MP4 demuxer, plus WAV/PCM for .wav uploads.
-# No FFmpeg, no network clients, no S3.
-symphonia = { version = "0.5", default-features = false, features = ["aac", "flac", "isomp4", "wav", "pcm"] }
-# WAV fast path (also pure Rust). Used only for RIFF/WAVE sniffing; everything else
-# goes through Symphonia so AAC/MP4/FLAC stay dependency-minimal.
-hound = "3.5"
-clap = { version = "4", features = ["derive"] }
-tower = { version = "0.5", features = ["util"] }
-# Typed body-cap signal: `http_body_util::LengthLimitError` is detected
-# through the full error source chain so over-cap streaming uploads (no
-# `Content-Length` / chunked) map to the stable 413 instead of a 400.
-http-body-util = "0.1"
-# Global HTTP body bound (same total as the streaming parser enforces); its
-# 413s are remapped to the stable error JSON by middleware.
-tower-http = { version = "0.6", features = ["limit"] }
+license = "MIT"
 
 [features]
 default = []
@@ -39,6 +11,29 @@ default = []
 cuda = ["tsumugi-ggml/cuda"]
 vulkan = ["tsumugi-ggml/vulkan"]
 
-[dev-dependencies]
-# No extra dev-deps: decode tests build WAV fixtures with hound (already a
-# main dependency), HTTP validation tests only exercise pure parsing helpers.
+[[bin]]
+name = "tsumugi-server"
+path = "src/main.rs"
+
+[dependencies]
+axum = { version = "0.8", features = ["json", "multipart"] }
+clap = { version = "4", features = ["derive"] }
+# WAV fast path (also pure Rust). Used only for RIFF/WAVE sniffing; everything else
+# goes through Symphonia so AAC/MP4/FLAC stay dependency-minimal.
+hound = "3.5"
+# Typed body-cap signal: `http_body_util::LengthLimitError` is detected
+# through the full error source chain so over-cap streaming uploads (no
+# `Content-Length` / chunked) map to the stable 413 instead of a 400.
+http-body-util = "0.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Pure-Rust compressed audio decoding. Minimal features on purpose:
+# FLAC + AAC + fragmented MP4 demuxer, plus WAV/PCM for .wav uploads.
+symphonia = { version = "0.5", default-features = false, features = ["aac", "flac", "isomp4", "pcm", "wav"] }
+tokio = { version = "1", features = ["full"] }
+tower = { version = "0.5", features = ["util"] }
+# Global HTTP body bound (same total as the streaming parser enforces); its
+# 413s are remapped to the stable error JSON by middleware.
+tower-http = { version = "0.6", features = ["limit"] }
+# Core inference + audio types. Path is relative from crates/server to crates/inference.
+tsumugi-ggml = { path = "../inference", version = "0.1.0" }
