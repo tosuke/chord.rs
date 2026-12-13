@@ -1,17 +1,16 @@
 //! Dedicated inference thread owning one resident [`InferenceRuntime`].
 //!
 //! Exactly one OS thread per [`crate::api::Engine`] constructs the runtime
-//! at load time (startup handshake) and executes the whole
-//! `analyze_prepared` body inside [`InferenceRuntime::run`]. Tokio
-//! `spawn_blocking` threads only rendezvous a job and block for the reply,
-//! so the backend weight cache survives whichever blocking thread submitted
+//! at load time. Each job runs one or more GPU stages. The submitting
+//! thread can join CPU tasks between jobs without occupying the resident
+//! worker. The weight cache survives whichever blocking thread submitted
 //! the request. No `unsafe Send` for GGML types: jobs are boxed
 //! `FnOnce(&InferenceRuntime)` closures, and `&Engine` itself is `Send`
 //! because the engine is `Sync`.
 //!
 //! Backpressure stays with the HTTP layer: the job channel is a zero-capacity
 //! rendezvous (`sync_channel(0)`), so there is no persistent or excess queue
-//! beyond the existing single GPU permit. A dead worker never yields silent
+//! beyond the bounded HTTP inference slots. A dead worker never yields silent
 //! success: [`InferenceWorker::run`] returns `Err` and the caller maps it to
 //! per-branch errors.
 //!

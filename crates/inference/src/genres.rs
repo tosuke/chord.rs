@@ -11,7 +11,7 @@ use std::{borrow::Cow, error::Error, fs::File, mem::size_of, path::Path};
 const WIDTH: i64 = 1024;
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
-#[derive(Deserialize, Clone, Debug)]
+#[derive(Deserialize, serde::Serialize, Clone, Debug)]
 pub struct Genre {
     pub id: u32,
     pub name: String,

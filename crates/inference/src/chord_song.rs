@@ -38,14 +38,15 @@ fn run_with(
     threads: i32,
 ) -> Result<()> {
     let started = std::time::Instant::now();
-    let profiling = std::env::var_os("TSUMUGI_TIMINGS").is_some();
+    let profiling = crate::timings::enabled();
+    let batch_size = crop_batch_size()?;
     let audio = Audio::open(path)?;
     let (info, values, refined_elapsed) = std::thread::scope(|scope| -> Result<_> {
         let (send, recv) = std::sync::mpsc::sync_channel(2);
         let audio_ref = &audio;
         let worker = scope.spawn(move || -> std::result::Result<(), String> {
             let wave = audio_ref.stereo(RATE);
-            produce(wave, crop_batch_size(), |batch| {
+            produce(wave, batch_size, |batch| {
                 send.send(batch).map_err(|_| "HCQT receiver closed".into())
             })
             .map_err(|err| err.to_string())
@@ -155,30 +156,232 @@ struct CropBatch {
     spec: Vec<f32>,
 }
 
+type ProducerResult = std::result::Result<(), String>;
+
+fn spawn_producer(
+    produce: impl FnOnce() -> ProducerResult + Send + 'static,
+) -> std::result::Result<std::thread::JoinHandle<ProducerResult>, String> {
+    std::thread::Builder::new()
+        .name("chord-crop-producer".into())
+        .spawn(produce)
+        .map_err(|error| format!("failed to start chord crop producer: {error}"))
+}
+
+/// Produces HCQT crops on a bounded CPU worker; GGML stays on the caller.
+pub(crate) struct PrefetchedCrops {
+    receiver: Option<std::sync::mpsc::Receiver<CropBatch>>,
+    producer: Option<std::result::Result<std::thread::JoinHandle<ProducerResult>, String>>,
+    prepared: std::collections::VecDeque<CropBatch>,
+}
+
+impl PrefetchedCrops {
+    pub(crate) fn start(wave: [Vec<f32>; 2]) -> Self {
+        let (send, receiver) = std::sync::mpsc::sync_channel(2);
+        let producer = crop_batch_size()
+            .map_err(|error| error.to_string())
+            .and_then(|batch_size| {
+                spawn_producer(move || {
+                    produce(wave, batch_size, |batch| {
+                        send.send(batch)
+                            .map_err(|_| -> Box<dyn Error> { "chord batch receiver closed".into() })
+                    })
+                    .map_err(|error| error.to_string())
+                })
+            });
+        Self {
+            receiver: Some(receiver),
+            producer: Some(producer),
+            prepared: std::collections::VecDeque::new(),
+        }
+    }
+
+    /// Prepare the first stem batch and, if CPU heads are still running, one
+    /// more batch already available in the bounded producer queue.
+    pub(crate) fn prepare_stems(
+        &mut self,
+        weights: &Weights<'_>,
+        threads: i32,
+        heads_ready: impl Fn() -> bool,
+    ) -> Result<usize> {
+        let mut stem_graph = None;
+        let prepared = self.prepare_batches(heads_ready, |batch| {
+            stem_batch(weights, threads, batch, &mut stem_graph)
+        });
+        drop(stem_graph);
+        prepared
+    }
+
+    pub(crate) fn logits(
+        mut self,
+        weights: &Weights<'_>,
+        info: &Annotations,
+        threads: i32,
+    ) -> Result<Vec<f32>> {
+        let gpu = !self.prepared.is_empty()
+            || std::env::var("TSUMUGI_GGML_DEVICE").is_ok_and(|device| device != "CPU");
+        let mut out = Vec::new();
+        let mut graph = None;
+        let mut stem_graph = None;
+        while let Some((mut batch, already_stemmed)) = self.next_logits_batch()? {
+            if gpu && !already_stemmed {
+                stem_batch(weights, threads, &mut batch, &mut stem_graph)?;
+            }
+            append(weights, batch, info, threads, &mut out, gpu, &mut graph)?;
+        }
+        Ok(out)
+    }
+
+    fn prepare_batches(
+        &mut self,
+        heads_ready: impl Fn() -> bool,
+        mut prepare: impl FnMut(&mut CropBatch) -> Result<()>,
+    ) -> Result<usize> {
+        let mut count = 0;
+        if self.prepared.is_empty() {
+            if let Some(mut batch) = self.next_batch()? {
+                prepare(&mut batch)?;
+                self.prepared.push_back(batch);
+                count += 1;
+            }
+        }
+        if self.prepared.len() == 1 && !heads_ready() {
+            if let Some(mut batch) = self.try_next_batch()? {
+                prepare(&mut batch)?;
+                self.prepared.push_back(batch);
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
+
+    fn next_logits_batch(&mut self) -> Result<Option<(CropBatch, bool)>> {
+        if let Some(batch) = self.prepared.pop_front() {
+            return Ok(Some((batch, true)));
+        }
+        self.next_batch()
+            .map(|batch| batch.map(|batch| (batch, false)))
+    }
+
+    fn next_batch(&mut self) -> Result<Option<CropBatch>> {
+        let started = std::time::Instant::now();
+        let received = self
+            .receiver
+            .as_ref()
+            .ok_or("chord crop receiver unavailable")?
+            .recv();
+        match received {
+            Ok(batch) => {
+                crate::timings::sample("crop_wait", 0, 0, started.elapsed());
+                Ok(Some(batch))
+            }
+            Err(_) => {
+                self.join_producer()?;
+                Ok(None)
+            }
+        }
+    }
+
+    fn try_next_batch(&mut self) -> Result<Option<CropBatch>> {
+        let received = self
+            .receiver
+            .as_ref()
+            .ok_or("chord crop receiver unavailable")?
+            .try_recv();
+        match received {
+            Ok(batch) => Ok(Some(batch)),
+            Err(std::sync::mpsc::TryRecvError::Empty) => Ok(None),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.join_producer()?;
+                Ok(None)
+            }
+        }
+    }
+
+    fn join_producer(&mut self) -> Result<()> {
+        match self.producer.take() {
+            Some(Ok(producer)) => match producer.join() {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(message)) => Err(message.into()),
+                Err(_) => Err("CQT producer panicked".into()),
+            },
+            Some(Err(message)) => Err(message.into()),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for PrefetchedCrops {
+    fn drop(&mut self) {
+        // An early return can leave the producer blocked on a full queue.
+        drop(self.receiver.take());
+        if let Some(Ok(producer)) = self.producer.take() {
+            let _ = producer.join();
+        }
+    }
+}
+
 pub fn logits(
     weights: &Weights<'_>,
     wave: [Vec<f32>; 2],
     info: &Annotations,
     threads: i32,
 ) -> Result<Vec<f32>> {
-    let mut out = Vec::new();
-    let mut graph = None;
-    produce(wave, crop_batch_size(), |batch| {
-        append(weights, batch, info, threads, &mut out, false, &mut graph)
-    })?;
-    Ok(out)
+    PrefetchedCrops::start(wave).logits(weights, info, threads)
 }
 
-fn crop_batch_size() -> usize {
+fn stem_batch(
+    weights: &Weights<'_>,
+    threads: i32,
+    batch: &mut CropBatch,
+    graph: &mut Option<chord_front::StemGraph>,
+) -> Result<()> {
+    let _progress = crate::progress::begin(crate::progress::Stage::Stem);
+    let started = std::time::Instant::now();
+    let shape = (batch.windows.len(), batch.frames);
+    if graph
+        .as_ref()
+        .is_none_or(|current| current.shape() != shape)
+    {
+        drop(graph.take());
+        *graph = Some(chord_front::StemGraph::new(
+            weights, shape.0, shape.1, threads,
+        )?);
+    }
+    let stem = graph
+        .as_mut()
+        .expect("stem graph")
+        .compute(&f32_le_bytes(&batch.spec))?;
+    crate::timings::sample(
+        "stem",
+        batch.frames,
+        batch.windows.len(),
+        started.elapsed(),
+    );
+    batch.spec = stem;
+    Ok(())
+}
+
+fn crop_batch_size() -> Result<usize> {
+    if let Some(value) = std::env::var_os("TSUMUGI_CHORD_BATCH_SIZE") {
+        return parse_crop_batch_size(&value.to_string_lossy());
+    }
+
     // The im2col path materializes a large workspace, so keep one crop in
     // each graph on this path and on CUDA.
     if chord_front::use_im2col()
         || std::env::var("TSUMUGI_GGML_DEVICE").is_ok_and(|name| name.starts_with("CUDA"))
     {
-        1
+        Ok(1)
     } else {
-        3
+        Ok(3)
     }
+}
+
+fn parse_crop_batch_size(value: &str) -> Result<usize> {
+    value
+        .parse::<std::num::NonZeroUsize>()
+        .map(|size| size.get())
+        .map_err(|_| "TSUMUGI_CHORD_BATCH_SIZE must be a positive integer".into())
 }
 
 fn produce(
@@ -226,6 +429,8 @@ fn append(
     stem: bool,
     graph: &mut Option<ChordGraph>,
 ) -> Result<()> {
+    let _progress = stem.then(|| crate::progress::begin(crate::progress::Stage::Stack));
+    let started = std::time::Instant::now();
     let n = batch.windows.len();
     let beat = f32_data(
         batch
@@ -253,6 +458,12 @@ fn append(
             &crop[i * stride + (a - lo) * CLASSES..i * stride + (b - lo) * CLASSES],
         );
     }
+    crate::timings::sample(
+        if stem { "stack" } else { "fused" },
+        batch.frames,
+        batch.windows.len(),
+        started.elapsed(),
+    );
     Ok(())
 }
 
@@ -441,4 +652,170 @@ fn key_features(info: &Annotations, offset: usize) -> Vec<f32> {
         }
     }
     values
+}
+
+#[cfg(test)]
+fn test_prefetched(
+    produce: impl FnOnce(std::sync::mpsc::SyncSender<CropBatch>) -> ProducerResult + Send + 'static,
+) -> PrefetchedCrops {
+    let (send, receiver) = std::sync::mpsc::sync_channel(2);
+    PrefetchedCrops {
+        receiver: Some(receiver),
+        producer: Some(spawn_producer(move || produce(send))),
+        prepared: std::collections::VecDeque::new(),
+    }
+}
+
+#[cfg(test)]
+fn test_batch(id: usize) -> CropBatch {
+    CropBatch {
+        windows: vec![(id, 0, 0)],
+        frames: id,
+        spec: vec![id as f32],
+    }
+}
+
+#[test]
+fn chord_batch_size_override() {
+    assert_eq!(parse_crop_batch_size("4").unwrap(), 4);
+    for value in ["", "0", "-1", "1.5", "abc"] {
+        assert!(parse_crop_batch_size(value).is_err());
+    }
+}
+
+#[test]
+fn producer_errors_are_returned_after_queued_batches() {
+    let mut crops = test_prefetched(|send| {
+        send.send(test_batch(1))
+            .map_err(|_| "receiver closed".to_owned())?;
+        Err("synthetic crop failure".to_owned())
+    });
+    assert!(crops.next_batch().unwrap().is_some());
+    let error = match crops.next_batch() {
+        Ok(_) => panic!("expected producer failure"),
+        Err(error) => error,
+    };
+    assert_eq!(error.to_string(), "synthetic crop failure");
+}
+
+#[test]
+fn producer_panics_are_returned_to_the_chord_consumer() {
+    let mut crops = test_prefetched(|_| panic!("synthetic crop panic"));
+    let error = match crops.next_batch() {
+        Ok(_) => panic!("expected producer panic"),
+        Err(error) => error,
+    };
+    assert_eq!(error.to_string(), "CQT producer panicked");
+}
+
+#[test]
+fn drop_disconnects_before_joining_a_blocked_producer() {
+    use std::time::Duration;
+
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let dropper = std::thread::spawn(move || {
+        let (full_tx, full_rx) = std::sync::mpsc::channel();
+        let crops = test_prefetched(move |send| {
+            for id in 1..=2 {
+                send.send(test_batch(id))
+                    .map_err(|_| "receiver closed".to_owned())?;
+            }
+            full_tx.send(()).unwrap();
+            assert!(send.send(test_batch(3)).is_err());
+            done_tx.send(()).unwrap();
+            Ok(())
+        });
+        full_rx.recv().unwrap();
+        drop(crops);
+    });
+
+    // Check that disconnect unblocks the sender before waiting on the join.
+    done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    dropper.join().unwrap();
+}
+
+#[test]
+fn prefetched_crops_is_send() {
+    fn assert_send<T: Send>() {}
+    assert_send::<PrefetchedCrops>();
+}
+
+#[test]
+fn preparation_respects_readiness_bound_and_order() {
+    use std::cell::Cell;
+    use std::time::Duration;
+
+    for heads_ready in [true, false] {
+        let (queued_send, queued_receive) = std::sync::mpsc::channel();
+        let mut crops = test_prefetched(move |send| {
+            send.send(test_batch(1))
+                .map_err(|_| "receiver closed".to_owned())?;
+            send.send(test_batch(2))
+                .map_err(|_| "receiver closed".to_owned())?;
+            queued_send.send(()).unwrap();
+            send.send(test_batch(3))
+                .map_err(|_| "receiver closed".to_owned())?;
+            Ok(())
+        });
+        queued_receive.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        let readiness_checks = Cell::new(0);
+        let count = crops
+            .prepare_batches(
+                || {
+                    readiness_checks.set(readiness_checks.get() + 1);
+                    heads_ready
+                },
+                |batch| {
+                    batch.spec.push(99.);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        let expected_prepared = if heads_ready { 1 } else { 2 };
+        assert_eq!(count, expected_prepared);
+        assert_eq!(readiness_checks.get(), 1);
+
+        let mut observed = Vec::new();
+        while let Some((batch, already_stemmed)) = crops.next_logits_batch().unwrap() {
+            observed.push((batch.windows[0].0, already_stemmed, batch.spec.len()));
+        }
+        assert_eq!(
+            observed,
+            vec![
+                (1, true, 2),
+                (2, !heads_ready, if heads_ready { 1 } else { 2 }),
+                (3, false, 1),
+            ]
+        );
+    }
+}
+
+#[test]
+fn preparation_does_not_wait_for_an_unavailable_second_batch() {
+    use std::time::Duration;
+
+    let (first_send, first_receive) = std::sync::mpsc::channel();
+    let (release_send, release_receive) = std::sync::mpsc::channel();
+    let mut crops = test_prefetched(move |send| {
+        send.send(test_batch(1))
+            .map_err(|_| "receiver closed".to_owned())?;
+        first_send.send(()).unwrap();
+        release_receive
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(|_| "test producer released".to_owned())?;
+        send.send(test_batch(2))
+            .map_err(|_| "receiver closed".to_owned())?;
+        Ok(())
+    });
+    first_receive.recv_timeout(Duration::from_secs(2)).unwrap();
+
+    let count = crops.prepare_batches(|| false, |_| Ok(())).unwrap();
+    assert_eq!(count, 1);
+    release_send.send(()).unwrap();
+    let mut observed = Vec::new();
+    while let Some((batch, already_stemmed)) = crops.next_logits_batch().unwrap() {
+        observed.push((batch.windows[0].0, already_stemmed));
+    }
+    assert_eq!(observed, vec![(1, true), (2, false)]);
 }
