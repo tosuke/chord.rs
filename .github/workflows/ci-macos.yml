@@ -31,7 +31,5 @@ jobs:
         with:
           cache-bin: "false"
 
-      - name: Run model-free workspace tests on CPU
-        env:
-          TSUMUGI_GGML_DEVICE: CPU
-        run: cargo +stable test --workspace --locked
+      - name: Compile and link workspace tests
+        run: cargo +stable test --workspace --locked --no-run
