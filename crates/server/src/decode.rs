@@ -233,9 +233,7 @@ fn decode_symphonia(
     let mut expected_frames: Option<u64> = None;
     let mut is_flac = false;
     let mut last_unsupported = String::from("no audio track found");
-    // Match the old non-gapless decode path: retain delay and padding.
-    let mut decoder_opts = AudioDecoderOptions::default();
-    decoder_opts.gapless = false;
+    let decoder_opts = AudioDecoderOptions::default();
     for track in format.tracks() {
         let Some(params) = track
             .codec_params
