@@ -145,7 +145,8 @@ fn run_with(
         );
     }
     let result = serde_json::json!({"audio":path,"duration":info.duration,"beats":info.beats,
-        "downbeats":info.downbeats,"keys":info.keys,"chords":decoded});
+        "downbeats":info.downbeats,"bars":info.bars,"meters":info.meters,
+        "keys":info.keys,"chords":decoded});
     println!("{result}");
     Ok(())
 }

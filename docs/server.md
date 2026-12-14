@@ -52,11 +52,19 @@ Partial success keeps HTTP 200 with the same shape: succeeding branches in
   success, or no genre branch succeeding). The top genre is the argmax
   score index into `genre_tags`.
 - `genres` → `{"scores": [× 137 in `genre_tags` order]}`.
-- `chords` → `{"duration", "beats", "downbeats", "keys", "chords"}`.
+- `chords` → `{"duration", "beats", "downbeats", "bars", "meters", "keys", "chords"}`.
 - `section_genres` →
-  `{"duration", "beats", "downbeats", "sections": [{start, end, label, bars,
+  `{"duration", "beats", "downbeats", "bars", "meters", "sections": [{start, end, label, bars,
   "scores": [× 137 in `genre_tags` order]}]}`. Boundaries/labels are literal decoder
   output (repeated adjacent labels are kept, never merged).
+- `bars`/`meters` (on `chords` and `section_genres`, from the shared beat
+  pass) mirror upstream `HeadBeats`: `bars` is one `{start, beats, unit,
+  meter}` per downbeat, where `unit` is the bar's denominator (2, 4, 8 or
+  16) chosen by the beat head's `bar_unit` output so the written tempo
+  does not jump (upstream `bar_tracker.denominators`), and `meter` is
+  `"<beats>/<unit>"` (e.g. `"7/8"`). `meters` lists the candidate
+  beats-per-bar values the tracker considered. (Note a section's own
+  `bars` field is its bar *count*, unrelated to this list.)
 - Partial success (≥ 1 result) is HTTP 200. If every requested analysis
   fails, the same structure is returned with HTTP 500.
 

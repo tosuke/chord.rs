@@ -1,4 +1,4 @@
-use super::{beat_decode::{BeatGrid, track}, beat_timing::{bar_layout, median_beat_step}, encoder, frame_head, key_head::{self, KeyInputs}};
+use super::{beat_decode::{Bar, BeatGrid, track}, beat_timing::{bar_layout, median_beat_step}, encoder, frame_head, key_head::{self, KeyInputs}};
 use crate::{
     numerics::{sigmoid, softmax},
     weights::{
@@ -30,6 +30,15 @@ pub struct Annotations {
     pub duration: f64,
     pub beats: Vec<f64>,
     pub downbeats: Vec<f64>,
+    /// Per-bar denominators/meters from the beat head's `bar_unit`
+    /// output (upstream `HeadBeats` `bars`). Defaulted so annotation
+    /// files written before `bars` existed still deserialize.
+    #[serde(default)]
+    pub bars: Vec<Bar>,
+    /// Candidate beats-per-bar meters the tracker considered (upstream
+    /// `HeadBeats` `meters`).
+    #[serde(default)]
+    pub meters: Vec<usize>,
     pub keys: Vec<Key>,
 }
 
@@ -149,7 +158,12 @@ fn infer_bundle(path: &Path, encoded: Encoded, threads: i32) -> Result<Annotatio
             })?;
         }
     }
-    let BeatGrid { beats, downbeats } = track(&outputs[0]);
+    let BeatGrid {
+        beats,
+        downbeats,
+        bars,
+        meters,
+    } = track(&outputs[0]);
     let keys = if beats.len() < 2 {
         vec![]
     } else {
@@ -175,6 +189,8 @@ fn infer_bundle(path: &Path, encoded: Encoded, threads: i32) -> Result<Annotatio
         duration,
         beats,
         downbeats,
+        bars,
+        meters,
         keys,
     })
 }

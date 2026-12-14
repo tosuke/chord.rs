@@ -1801,12 +1801,51 @@ mod tests {
             .to_string()
     }
 
+    /// Tracked bars as upstream `HeadBeats` writes them: one entry per
+    /// downbeat with its beat count, the `bar_unit` denominator (`unit`)
+    /// chosen for it, and the combined `meter` (`"<beats>/<unit>"`).
+    /// `meters` lists the candidate beats-per-bar values considered.
+    fn assert_bars_value(value: &Value) {
+        let bars = value
+            .get("bars")
+            .and_then(Value::as_array)
+            .expect("result has a `bars` array");
+        assert!(!bars.is_empty(), "a real song decodes to bars");
+        assert!(
+            value
+                .get("meters")
+                .and_then(Value::as_array)
+                .is_some_and(|meters| !meters.is_empty()),
+            "result has candidate `meters`"
+        );
+        let mut prev_start = f64::NEG_INFINITY;
+        for bar in bars {
+            let start = bar["start"].as_f64().expect("every bar has a start");
+            let beats = bar["beats"].as_u64().expect("every bar has a beat count");
+            let unit = bar["unit"]
+                .as_u64()
+                .expect("every bar has a `unit` denominator");
+            assert!(
+                [2, 4, 8, 16].contains(&unit),
+                "bar denominator is a beat unit, got {unit}"
+            );
+            assert_eq!(
+                bar["meter"].as_str(),
+                Some(format!("{beats}/{unit}").as_str()),
+                "bar meter combines its beats and unit"
+            );
+            assert!(start > prev_start, "bars are ordered");
+            prev_start = start;
+        }
+    }
+
     /// Chords payload: duration plus non-empty beats/downbeats/keys/chords
     /// with ordered chord intervals carrying literal labels.
     fn assert_chords_value(value: &Value) {
         for key in ["duration", "beats", "downbeats", "keys", "chords"] {
             assert!(value.get(key).is_some(), "chords has `{key}`");
         }
+        assert_bars_value(value);
         assert!(
             !value["beats"].as_array().unwrap().is_empty(),
             "a real song decodes to beats"
@@ -1857,6 +1896,7 @@ mod tests {
         for key in ["duration", "beats", "downbeats", "sections"] {
             assert!(value.get(key).is_some(), "section_genres has `{key}`");
         }
+        assert_bars_value(value);
         let sections = value["sections"]
             .as_array()
             .expect("section_genres has a `sections` array");

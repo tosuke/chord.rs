@@ -1,7 +1,29 @@
 use crate::numerics::{median, sigmoid, softmax};
 use serde::{Deserialize, Serialize};
 
-/// Tracked beat grid: downbeat-agnostic beats plus downbeat times.
+/// Denominators the beat head's `bar_unit` output can take (upstream
+/// `heads.UNITS`): the `/d` in a bar's `meter` (`"7/8"`).
+pub const UNITS: [u32; 4] = [2, 4, 8, 16];
+
+/// Upstream `bar_tracker.denominators` cost of a written-tempo jump
+/// between neighbouring bars (`tempo_weight`, `HeadBeats` default 4.0).
+const TEMPO_WEIGHT: f64 = 4.0;
+
+/// One tracked bar, mirroring upstream `HeadBeats.track_probabilities`:
+/// `{"start", "beats", "unit", "meter"}` where `unit` is the bar's
+/// denominator and `meter` is `"<beats>/<unit>"`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Bar {
+    pub start: f64,
+    pub beats: usize,
+    pub unit: u32,
+    pub meter: String,
+}
+
+/// Tracked beat grid: downbeat-agnostic beats plus downbeat times, the
+/// per-bar denominators/meters derived from the head's `bar_unit`
+/// probabilities (logits `45..49`, upstream `bar_tracker.denominators`),
+/// and the candidate beats-per-bar meters the tracker considered.
 ///
 /// Named so call sites read `grid.beats` / `grid.downbeats` instead of
 /// destructuring an anonymous `(Vec<f64>, Vec<f64>)` tuple.
@@ -9,6 +31,134 @@ use serde::{Deserialize, Serialize};
 pub struct BeatGrid {
     pub beats: Vec<f64>,
     pub downbeats: Vec<f64>,
+    #[serde(default)]
+    pub bars: Vec<Bar>,
+    #[serde(default)]
+    pub meters: Vec<usize>,
+}
+
+/// Per-bar denominators from `bar_unit` probabilities (`[frames, 4]` over
+/// [`UNITS`] at 25 Hz), chosen so the written tempo does not jump: a
+/// Viterbi over the bars with the head's log-probability (mean over the
+/// bar) as each bar's score and `TEMPO_WEIGHT * |ln(q / q_prev)|`
+/// between neighbours, `q` = beat interval * unit / 4 (the quarter
+/// note's length). The same beat keeps its denominator (8 <-> 4 would
+/// halve or double `q`), and 4/4 -> 7/8 at twice the beat speed is
+/// written /8, not 7/4. Bars with fewer than two beats have no interval
+/// (`NaN` upstream) and pay no transition cost.
+fn denominators(
+    beats: &[f64],
+    downbeats: &[f64],
+    bar_unit: &[[f32; 4]],
+    duration: f64,
+) -> Vec<u32> {
+    if downbeats.is_empty() {
+        return Vec::new();
+    }
+    let ends: Vec<f64> = downbeats
+        .iter()
+        .skip(1)
+        .copied()
+        .chain(std::iter::once(duration))
+        .collect();
+    let mut emit = Vec::with_capacity(downbeats.len());
+    let mut ibi = Vec::with_capacity(downbeats.len());
+    for (&start, &end) in downbeats.iter().zip(&ends) {
+        let f0 = (start * 25.0) as usize;
+        let mean = if f0 < bar_unit.len() {
+            let f1 = ((end * 25.0) as usize).max(f0 + 1).min(bar_unit.len());
+            let mut sum = [0.0f64; 4];
+            for row in &bar_unit[f0..f1] {
+                for (s, &p) in sum.iter_mut().zip(row) {
+                    *s += f64::from(p);
+                }
+            }
+            let n = (f1 - f0) as f64;
+            sum.map(|s| s / n)
+        } else {
+            [0.25; 4]
+        };
+        emit.push(mean.map(|p| (p + 1e-6).ln()));
+        let inside: Vec<f64> = beats
+            .iter()
+            .copied()
+            .filter(|&b| b >= start - 0.01 && b < end + 0.01)
+            .collect();
+        ibi.push(if inside.len() > 1 {
+            let mut diffs: Vec<f64> = inside.windows(2).map(|w| w[1] - w[0]).collect();
+            median(&mut diffs).unwrap_or(f64::NAN)
+        } else {
+            f64::NAN
+        });
+    }
+    let q: [f64; 4] = UNITS.map(|u| (f64::from(u) / 4.0).ln());
+    let first_max = |values: &[f64; 4]| {
+        let mut best = 0;
+        for j in 1..4 {
+            if values[j] > values[best] {
+                best = j;
+            }
+        }
+        best
+    };
+    let mut score = emit[0];
+    let mut back = vec![[0usize; 4]; emit.len()];
+    for i in 1..emit.len() {
+        let mut next = [f64::NEG_INFINITY; 4];
+        for (j, slot) in next.iter_mut().enumerate() {
+            let mut chosen = (f64::NEG_INFINITY, 0usize);
+            for k in 0..4 {
+                let cost = if ibi[i - 1].is_nan() || ibi[i].is_nan() {
+                    0.0
+                } else {
+                    TEMPO_WEIGHT * ((ibi[i].ln() + q[j]) - (ibi[i - 1].ln() + q[k])).abs()
+                };
+                let total = score[k] - cost;
+                if total > chosen.0 {
+                    chosen = (total, k);
+                }
+            }
+            back[i][j] = chosen.1;
+            *slot = chosen.0 + emit[i][j];
+        }
+        score = next;
+    }
+    let mut path = vec![first_max(&score)];
+    for i in (1..emit.len()).rev() {
+        path.push(back[i][*path.last().unwrap()]);
+    }
+    path.reverse();
+    path.iter().map(|&j| UNITS[j]).collect()
+}
+
+/// Tracked bars with denominator/meter per bar, as upstream
+/// `HeadBeats.track_probabilities` builds them from the tracked grid and
+/// the `bar_unit` probabilities. `duration` is the frame span
+/// (`frames / 25`), matching upstream's `len(probs["beat"]) / HEAD_RATE`.
+fn tracked_bars(
+    beats: &[f64],
+    downbeats: &[f64],
+    bar_unit: &[[f32; 4]],
+    frames: usize,
+) -> Vec<Bar> {
+    let units = denominators(beats, downbeats, bar_unit, frames as f64 / 25.0);
+    downbeats
+        .iter()
+        .enumerate()
+        .map(|(i, &start)| {
+            let end = downbeats.get(i + 1).copied().unwrap_or(f64::INFINITY);
+            let count = beats
+                .iter()
+                .filter(|&&b| b >= start - 1e-6 && b < end - 1e-6)
+                .count();
+            Bar {
+                start,
+                beats: count,
+                unit: units[i],
+                meter: format!("{count}/{}", units[i]),
+            }
+        })
+        .collect()
 }
 
 pub fn track(logits: &[f32]) -> BeatGrid {
@@ -264,9 +414,21 @@ pub fn track(logits: &[f32]) -> BeatGrid {
     for v in beats.iter_mut().chain(downs.iter_mut()) {
         *v = (*v * 10000.).round_ties_even() / 10000.;
     }
+    let bar_unit: Vec<[f32; 4]> = logits
+        .as_chunks::<51>()
+        .0
+        .iter()
+        .map(|row| {
+            let p = softmax(&row[45..49]);
+            [p[0], p[1], p[2], p[3]]
+        })
+        .collect();
+    let bars = tracked_bars(&beats, &downs, &bar_unit, frames);
     BeatGrid {
         beats,
         downbeats: downs,
+        bars,
+        meters: metres,
     }
 }
 
@@ -336,4 +498,65 @@ fn refold(beats: &mut Vec<f64>, downs: &mut Vec<f64>) {
         k += 1;
         v
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One bar's worth of `bar_unit` probability rows favouring `unit`.
+    fn rows(unit: usize, frames: usize) -> Vec<[f32; 4]> {
+        let mut row = [0.05f32; 4];
+        row[unit] = 0.85;
+        vec![row; frames]
+    }
+
+    #[test]
+    fn denominators_follow_the_head_at_a_steady_tempo() {
+        // Two 4-beat bars at 0.5 s beats; the head reads /8 for both.
+        let beats = [0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5];
+        let probs = rows(2, 100);
+        assert_eq!(denominators(&beats, &[0.0, 2.0], &probs, 4.0), vec![8, 8]);
+    }
+
+    #[test]
+    fn denominators_keep_the_written_tempo_when_the_beat_speed_doubles() {
+        // 4/4 at 0.5 s beats, then 7 beats at 0.25 s: the old beat keeps
+        // its denominator, so the second bar is read /8, not 7/4. The head
+        // only mildly favours /4 on the fast bar, so tempo continuity wins.
+        let beats: Vec<f64> = [0.0, 0.5, 1.0, 1.5]
+            .into_iter()
+            .chain((0..7).map(|i| 2.0 + 0.25 * i as f64))
+            .collect();
+        let mut probs = rows(1, 50);
+        probs.extend((0..50).map(|_| [0.40, 0.45, 0.10, 0.05]));
+        assert_eq!(denominators(&beats, &[0.0, 2.0], &probs, 4.0), vec![4, 8]);
+    }
+
+    #[test]
+    fn denominators_pay_no_transition_cost_without_two_beats_in_a_bar() {
+        // Single-beat bars have no beat interval: each bar follows the head.
+        let beats = [0.0, 1.0];
+        let mut probs = rows(0, 25);
+        probs.extend(rows(3, 25));
+        assert_eq!(denominators(&beats, &[0.0, 1.0], &probs, 2.0), vec![2, 16]);
+    }
+
+    #[test]
+    fn tracked_bars_carry_unit_and_meter_per_bar() {
+        let beats = [0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0];
+        let probs = rows(2, 100);
+        let bars = tracked_bars(&beats, &[0.0, 2.0], &probs, 100);
+        assert_eq!(bars.len(), 2);
+        assert_eq!((bars[0].start, bars[0].beats, bars[0].unit), (0.0, 4, 8));
+        assert_eq!(bars[0].meter, "4/8");
+        // The last bar runs to the end of the grid (no following downbeat).
+        assert_eq!((bars[1].beats, bars[1].meter.as_str()), (3, "3/8"));
+    }
+
+    #[test]
+    fn no_downbeats_means_no_bars() {
+        assert!(tracked_bars(&[0.0, 0.5], &[], &rows(1, 10), 10).is_empty());
+        assert!(denominators(&[0.0], &[], &rows(1, 10), 1.0).is_empty());
+    }
 }

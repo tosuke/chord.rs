@@ -46,7 +46,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         let grid = beat_decode::track(&logits);
         println!(
             "{}",
-            serde_json::json!({"beats":grid.beats,"downbeats":grid.downbeats})
+            serde_json::json!({"beats":grid.beats,"downbeats":grid.downbeats,"bars":grid.bars,"meters":grid.meters})
         );
         return Ok(());
     }

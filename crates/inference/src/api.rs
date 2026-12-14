@@ -371,12 +371,17 @@ impl Engine {
             None => Ok((None, None)),
             Some(Next::Finished(result)) => result,
             Some(Next::Waiting(pending)) => {
+                let Pending {
+                    states,
+                    heads: task,
+                    crops,
+                } = *pending;
                 let wait = Instant::now();
-                let heads = pending.heads.join();
+                let heads = task.join();
                 trace.timings.stage("wait_heads", wait.elapsed());
                 heads.and_then(|heads| {
                     self.stage(trace, "back", move |shared, gpu, timings| {
-                        shared.back(pending.states, pending.crops, heads, gpu, timings)
+                        shared.back(states, crops, heads, gpu, timings)
                     })
                 })
             }
@@ -463,7 +468,9 @@ struct Front {
 type Back = (Option<Decode>, Option<Branch>);
 
 enum Next {
-    Waiting(Pending),
+    // Boxed: `Pending` carries the shared states/beat results and dwarfs
+    // the `Finished` payload.
+    Waiting(Box<Pending>),
     Finished(StageResult<Back>),
 }
 
@@ -560,11 +567,11 @@ impl EngineShared {
                         .map(|heads| self.back(states, crops, heads, gpu, timings)),
                 )
             } else {
-                Next::Waiting(Pending {
+                Next::Waiting(Box::new(Pending {
                     states,
                     heads,
                     crops,
-                })
+                }))
             }
         });
         Ok(Front { genres, next })
@@ -605,6 +612,7 @@ impl EngineShared {
                     .map_err(|e| e.to_string())?;
                 Ok(serde_json::json!({
                     "duration": info.duration, "beats": info.beats, "downbeats": info.downbeats,
+                    "bars": info.bars, "meters": info.meters,
                     "keys": info.keys, "chords": chords,
                 }))
             }))
@@ -622,6 +630,8 @@ impl EngineShared {
                     &SectionBeats {
                         beats: &heads.beats,
                         downbeats: &heads.downbeats,
+                        bars: &heads.bars,
+                        meters: &heads.meters,
                         melody: heads.melody,
                         duration: heads.duration,
                     },
@@ -697,6 +707,8 @@ impl EngineShared {
             "duration": beats.duration,
             "beats": beats.beats,
             "downbeats": beats.downbeats,
+            "bars": beats.bars,
+            "meters": beats.meters,
             "sections": out,
         }))
     }
@@ -839,6 +851,8 @@ struct SharedBeats {
     duration: f64,
     beats: Vec<f64>,
     downbeats: Vec<f64>,
+    bars: Vec<beat_decode::Bar>,
+    meters: Vec<usize>,
     melody: Vec<f32>,
     // Harmony/key failures are local to chords. Sections still use the grid.
     chords: Option<std::result::Result<Annotations, String>>,
@@ -858,7 +872,12 @@ fn chord_cpu_heads(
 ) -> std::result::Result<SharedBeats, String> {
     let heads = annotations::beat_melody_logits(weights, states, threads)
         .map_err(|error| error.to_string())?;
-    let beat_decode::BeatGrid { beats, downbeats } = beat_decode::track(&heads.beat_logits);
+    let beat_decode::BeatGrid {
+        beats,
+        downbeats,
+        bars,
+        meters,
+    } = beat_decode::track(&heads.beat_logits);
     let chord_info = || -> Result<Annotations> {
         let harmony = annotations::harmony_logits(weights, states, threads)?;
         let keys = annotations::keys_strict(
@@ -877,6 +896,8 @@ fn chord_cpu_heads(
             duration,
             beats: beats.clone(),
             downbeats: downbeats.clone(),
+            bars: bars.clone(),
+            meters: meters.clone(),
             keys,
         })
     };
@@ -885,6 +906,8 @@ fn chord_cpu_heads(
         duration,
         beats,
         downbeats,
+        bars,
+        meters,
         melody: heads.melody_logits,
         chords,
     })
@@ -897,6 +920,8 @@ fn chord_cpu_heads(
 struct SectionBeats<'a> {
     beats: &'a [f64],
     downbeats: &'a [f64],
+    bars: &'a [beat_decode::Bar],
+    meters: &'a [usize],
     melody: Vec<f32>,
     duration: f64,
 }
