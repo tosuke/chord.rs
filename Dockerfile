@@ -73,7 +73,7 @@ CARGO_BUILD_JOBS="$OPT_CARGO_JOBS"; export CARGO_BUILD_JOBS
 echo "parallelism: CMAKE_BUILD_PARALLEL_LEVEL=$OPT_CMAKE_JOBS CARGO_BUILD_JOBS=$OPT_CARGO_JOBS"
 cargo build --locked --release -p tsumugi-server -p tsumugi-ggml --features vulkan
 if [ "$MODE" = "deps" ]; then
-    cargo clean --release -p tsumugi-server -p tsumugi-ggml
+    cargo clean --locked --release -p tsumugi-server -p tsumugi-ggml
     if [ -e "$CARGO_TARGET_DIR/release/tsumugi-server" ] || [ -e "$CARGO_TARGET_DIR/release/tsumugi-ggml" ]; then echo "stub app output survived clean" >&2; exit 1; fi
     if [ -z "$(ls "$CARGO_TARGET_DIR/release/deps")" ]; then echo "dependency artifacts missing after clean" >&2; exit 1; fi
     echo "deps: stub packages expired, dependencies retained"
