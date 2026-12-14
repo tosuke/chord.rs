@@ -178,13 +178,12 @@ fn decode_symphonia(
     filename_hint: Option<&str>,
     max_duration_secs: u64,
 ) -> Result<DecodedAudio, DecodeError> {
-    use symphonia::core::audio::{AudioBuffer, Signal};
-    use symphonia::core::codecs::{CODEC_TYPE_FLAC, DecoderOptions};
+    use symphonia::core::codecs::audio::{AudioDecoderOptions, well_known::CODEC_ID_FLAC};
     use symphonia::core::errors::Error as SymphoniaError;
     use symphonia::core::formats::FormatOptions;
+    use symphonia::core::formats::probe::Hint;
     use symphonia::core::io::MediaSourceStream;
     use symphonia::core::meta::MetadataOptions;
-    use symphonia::core::probe::Hint;
     use symphonia::default::{get_codecs, get_probe};
 
     let mut hint = Hint::new();
@@ -201,12 +200,12 @@ fn decode_symphonia(
     // second copy of the compressed bytes.
     let source = MediaSourceStream::new(Box::new(Cursor::new(data)), Default::default());
 
-    let probed = get_probe()
-        .format(
+    let mut format = get_probe()
+        .probe(
             &hint,
             source,
-            &FormatOptions::default(),
-            &MetadataOptions::default(),
+            FormatOptions::default(),
+            MetadataOptions::default(),
         )
         .map_err(|err| match err {
             SymphoniaError::IoError(io) => {
@@ -222,7 +221,6 @@ fn decode_symphonia(
             }
             _ => DecodeError::Unsupported(format!("unrecognized audio format: {err}")),
         })?;
-    let mut format = probed.format;
 
     // Choose the first track a registered decoder can actually open. With the
     // minimal feature set, video/subtitle tracks in MP4 fail here and are
@@ -235,12 +233,22 @@ fn decode_symphonia(
     let mut expected_frames: Option<u64> = None;
     let mut is_flac = false;
     let mut last_unsupported = String::from("no audio track found");
-    for track in format.tracks().to_vec() {
-        match get_codecs().make(&track.codec_params, &DecoderOptions::default()) {
+    // Match the old non-gapless decode path: retain delay and padding.
+    let mut decoder_opts = AudioDecoderOptions::default();
+    decoder_opts.gapless = false;
+    for track in format.tracks() {
+        let Some(params) = track
+            .codec_params
+            .as_ref()
+            .and_then(|params| params.audio())
+        else {
+            continue;
+        };
+        match get_codecs().make_audio_decoder(params, &decoder_opts) {
             Ok(dec) => {
                 track_id = Some(track.id);
-                expected_frames = track.codec_params.n_frames;
-                is_flac = track.codec_params.codec == CODEC_TYPE_FLAC;
+                expected_frames = track.num_frames;
+                is_flac = params.codec == CODEC_ID_FLAC;
                 decoder = Some(dec);
                 break;
             }
@@ -267,26 +275,25 @@ fn decode_symphonia(
     };
 
     let mut samples: Vec<f32> = Vec::new();
+    let mut interleaved = Vec::new();
     let mut channels: Option<usize> = None;
     let mut rate: Option<u32> = None;
     let mut total_frames: u64 = 0;
 
     loop {
         let packet = match format.next_packet() {
-            Ok(packet) => packet,
+            Ok(Some(packet)) => packet,
+            Ok(None) => break,
             Err(SymphoniaError::ResetRequired) => continue,
-            // Only a clean end-of-stream ends the loop. Any other I/O
-            // failure (connection/file cut mid-packet, etc.) is corruption,
-            // not EOF; `Interrupted` is transient and retried.
-            Err(SymphoniaError::IoError(io)) => match io.kind() {
-                std::io::ErrorKind::UnexpectedEof => break,
-                std::io::ErrorKind::Interrupted => continue,
-                _ => {
-                    return Err(DecodeError::Corrupt(format!(
-                        "unreadable audio stream: {io}"
-                    )));
-                }
-            },
+            // Symphonia 0.6 reports clean EOF as Ok(None).
+            Err(SymphoniaError::IoError(io)) if io.kind() == std::io::ErrorKind::Interrupted => {
+                continue;
+            }
+            Err(SymphoniaError::IoError(io)) => {
+                return Err(DecodeError::Corrupt(format!(
+                    "unreadable audio stream: {io}"
+                )));
+            }
             Err(SymphoniaError::DecodeError(what)) => {
                 return Err(DecodeError::Corrupt(format!("malformed packet: {what}")));
             }
@@ -296,9 +303,11 @@ fn decode_symphonia(
             Err(SymphoniaError::Unsupported(what)) => {
                 return Err(aac_or_unsupported(what));
             }
-            Err(SymphoniaError::SeekError(_)) => break,
+            Err(err) => {
+                return Err(DecodeError::Corrupt(format!("demux failure: {err}")));
+            }
         };
-        if packet.track_id() != track_id {
+        if packet.track_id != track_id {
             continue;
         }
         let decoded = match decoder.decode(&packet) {
@@ -321,9 +330,9 @@ fn decode_symphonia(
             }
         };
 
-        let spec = *decoded.spec();
-        let cur_channels = spec.channels.count();
-        let cur_rate = spec.rate;
+        let spec = decoded.spec();
+        let cur_channels = spec.channels().count();
+        let cur_rate = spec.rate();
         if cur_channels == 0 || cur_rate == 0 {
             return Err(DecodeError::Corrupt("decoder reported empty format".into()));
         }
@@ -348,16 +357,10 @@ fn decode_symphonia(
             )));
         }
 
-        // Normalize every sample format through Symphonia's FromSample impls
-        // into f32, then interleave. `convert` handles U8/U16/U24/U32,
-        // S8/S16/S24/S32 and F32/F64 uniformly. The destination must have at
-        // least the source capacity (not just `frames`).
         let frames = decoded.frames();
         if frames == 0 {
             continue;
         }
-        let mut f32buf = AudioBuffer::<f32>::new(decoded.capacity() as u64, spec);
-        decoded.convert(&mut f32buf);
         total_frames += frames as u64;
         if let Some(limit) = max_frames_for(rate_hz, max_duration_secs)
             && total_frames > limit
@@ -366,12 +369,9 @@ fn decode_symphonia(
                 "audio exceeds {max_duration_secs}s limit"
             )));
         }
-        samples.reserve(frames * cur_channels);
-        for frame in 0..frames {
-            for ch in 0..cur_channels {
-                samples.push(f32buf.chan(ch)[frame]);
-            }
-        }
+        // Convert to interleaved f32 and reuse the temporary packet buffer.
+        decoded.copy_to_vec_interleaved(&mut interleaved);
+        samples.extend_from_slice(&interleaved);
         // Hard backstop against OOM on adversarial headers even when duration
         // is unbounded: ~32M frames (~8min stereo at 192kHz) is plenty.
         if max_duration_secs == 0 && total_frames > 33_554_432 {
@@ -503,16 +503,16 @@ mod tests {
         // hound fast path would also accept. This exercises the same packet
         // loop used for FLAC/AAC/MP4: track choice, incremental frame
         // counting, and f32 interleaving.
-        let bytes = wav_fixture(2, 22_050, 2_000);
+        let bytes = wav_fixture(2, 22_050, 10_000);
         let decoded = decode_symphonia(bytes, Some("up.wav"), 900).unwrap();
         assert_eq!(decoded.channels, 2);
         assert_eq!(decoded.rate, 22_050);
-        assert_eq!(decoded.samples.len(), 4_000);
+        assert_eq!(decoded.samples.len(), 20_000);
         // Same bytes through the public entry point (hound fast path) agree
-        // on layout.
-        let fast = decode_bytes(wav_fixture(2, 22_050, 2_000), Some("up.wav"), 900).unwrap();
+        // on the full interleaved output, including across packet boundaries.
+        let fast = decode_bytes(wav_fixture(2, 22_050, 10_000), Some("up.wav"), 900).unwrap();
         assert_eq!((fast.channels, fast.rate), (decoded.channels, decoded.rate));
-        assert_eq!(fast.samples.len(), decoded.samples.len());
+        assert_eq!(fast.samples, decoded.samples);
     }
 
     #[test]
